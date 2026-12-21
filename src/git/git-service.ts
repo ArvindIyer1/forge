@@ -106,6 +106,9 @@ export class GitService {
     requestedPath: string | undefined,
     signal?: AbortSignal,
   ): Promise<GitCommandResult> {
+    // A root-scoped diff must follow the same sensitive-file filtering path as
+    // an unscoped diff. Passing "." as a literal Git path would skip that filter.
+    if (requestedPath === ".") requestedPath = undefined;
     await this.assertNoNestedRepositories();
     signal?.throwIfAborted();
     const rawStatus = await runProcess(this.options, this.repositoryRoot, buildArgs("status", {}), signal);
@@ -181,6 +184,7 @@ export class GitService {
       throw new Error("A safe repository-relative path is required.");
     }
     const normalized = input.replaceAll("\\", "/");
+    if (normalized === ".") return ".";
     const segments = normalized.split("/").filter(Boolean);
     if (segments.length === 0 || segments.some((part) => part === "." || part === ".." || isSensitive(part))) {
       throw new Error("The requested Git path is blocked.");

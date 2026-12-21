@@ -6,7 +6,7 @@ const argumentsSchema = z.object({ path: z.string().min(1).max(4096).optional() 
 
 export const gitDiffStagedTool: Tool<z.infer<typeof argumentsSchema>> = {
   name: "git_diff_staged",
-  description: "Inspect changes staged in the Git index. An optional literal workspace-relative path narrows the diff. Read only.",
+  description: "Inspect changes staged in the Git index. Omit path to inspect all changes, or use '.' for the workspace root; a workspace-relative path narrows the diff. Read only.",
   schema: argumentsSchema,
   async execute(args, context) {
     context.signal?.throwIfAborted();

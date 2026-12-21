@@ -15,6 +15,13 @@ export class ToolRegistry {
 
     const parameters = z.toJSONSchema(tool.schema);
     delete parameters.$schema;
+    // Groq validates generated arguments against this JSON Schema before they
+    // reach FORGE. Keep path checks strict in Zod, but let FORGE return a
+    // recoverable validation result when the model emits an empty path.
+    if (["list_files", "git_diff", "git_diff_staged"].includes(tool.name)) {
+      const properties = parameters.properties as Record<string, Record<string, unknown>> | undefined;
+      if (properties?.path) delete properties.path.minLength;
+    }
     const definition: ToolDefinition = {
       name: tool.name,
       description: tool.description,

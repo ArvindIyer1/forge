@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -9,7 +9,8 @@ import { createDefaultToolRegistry } from "../src/tools/create-default.js";
 import { listFilesTool } from "../src/tools/list-files.js";
 import { readFileTool } from "../src/tools/read-file.js";
 import { editFileTool } from "../src/tools/edit-file.js";
-import { prepareCreate, prepareEdit, applyFileChange } from "../src/tools/file-changes.js";
+import { deleteFileTool } from "../src/tools/delete-file.js";
+import { prepareCreate, prepareDelete, prepareEdit, applyFileChange } from "../src/tools/file-changes.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { searchFilesTool } from "../src/tools/search-files.js";
 import { writeFileTool } from "../src/tools/write-file.js";
@@ -35,13 +36,14 @@ describe("tool registry and executor", () => {
   it("registers workspace and Git tools with provider-neutral definitions", () => {
     const registry = createDefaultToolRegistry();
 
-    expect(registry.size).toBe(11);
+    expect(registry.size).toBe(12);
     expect(registry.definitions().map((definition) => definition.name)).toEqual([
       "list_files",
       "read_file",
       "search_files",
       "write_file",
       "edit_file",
+      "delete_file",
       "git_status",
       "git_diff",
       "git_diff_staged",
@@ -77,6 +79,40 @@ describe("tool registry and executor", () => {
     expect(JSON.parse(unknown.content).error).toContain("Unknown tool");
     expect(invalid.ok).toBe(false);
     expect(JSON.parse(invalid.content).error).toContain("Invalid arguments");
+  });
+
+  it("rejects an empty list_files path and lists the workspace root with '.'", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "README.md"), "hello\n");
+    const executor = new ToolExecutor(createDefaultToolRegistry());
+
+    const empty = await executor.execute(makeCall("list_files", { path: "" }), { workspace });
+    const root = await executor.execute(makeCall("list_files", { path: "." }), { workspace });
+
+    expect(empty.ok).toBe(false);
+    expect(JSON.parse(empty.content).error).toContain("path: Too small");
+    expect(root).toMatchObject({ ok: true });
+    expect(JSON.parse(root.content).result.files).toContain("README.md");
+    const listDefinition = executor.definitions().find((tool) => tool.name === "list_files")!;
+    expect((listDefinition.parameters.properties as any).path.minLength).toBeUndefined();
+  });
+
+  it("returns malformed arguments as a validation error without executing the tool", async () => {
+    const workspace = await makeWorkspace();
+    let executions = 0;
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "strict_tool",
+      description: "Strict test tool.",
+      schema: z.object({ path: z.string().min(1) }).strict(),
+      execute: () => { executions += 1; return "unexpected"; },
+    });
+
+    const result = await new ToolExecutor(registry).execute(makeCall("strict_tool", "not an object"), { workspace });
+
+    expect(result.ok).toBe(false);
+    expect(JSON.parse(result.content).error).toContain("Invalid arguments");
+    expect(executions).toBe(0);
   });
 
   it("catches tool execution errors and handles several calls in order", async () => {
@@ -240,5 +276,139 @@ describe("write and edit file tools", () => {
     await expect(applyFileChange(workspace, proposal)).rejects.toThrow("changed after");
     expect(await originalSnapshot("edit.txt").then((snapshot) => snapshot.content)).toBe("concurrent edit");
     expect((await readdir(workspace.root)).filter((name) => name.startsWith(".forge-") && name.endsWith(".tmp"))).toEqual([]);
+  });
+});
+
+describe("delete_file tool", () => {
+  it("deletes an existing file only after explicit approval and reports bytesDeleted", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "obsolete.txt"), "remove me\n");
+
+    let seenProposal: { operation: string; path: string; diff: string } | undefined;
+    const rejected = await deleteFileTool.execute(
+      { path: "obsolete.txt" },
+      {
+        workspace,
+        requestApproval: async (proposal) => {
+          seenProposal = proposal;
+          return "rejected";
+        },
+      },
+    );
+    expect(seenProposal?.operation).toBe("delete");
+    expect(seenProposal?.path).toBe("obsolete.txt");
+    expect(seenProposal?.diff).toContain("-remove me");
+    expect(rejected).toEqual({ status: "rejected", path: "obsolete.txt", operation: "delete" });
+    expect(await workspace.readTextFile("obsolete.txt")).toBe("remove me\n");
+
+    const approved = await deleteFileTool.execute(
+      { path: "obsolete.txt" },
+      { workspace, requestApproval: async () => "approved" },
+    );
+    expect(approved).toEqual({ status: "approved", path: "obsolete.txt", operation: "delete", bytesDeleted: 10 });
+    await expect(workspace.readTextFile("obsolete.txt")).rejects.toThrow();
+  });
+
+  it("fails safely when approval callback is missing", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "keep.txt"), "still here\n");
+
+    await expect(deleteFileTool.execute({ path: "keep.txt" }, { workspace })).rejects.toThrow("approval is not configured");
+    expect(await workspace.readTextFile("keep.txt")).toBe("still here\n");
+  });
+
+  it("blocks invalid paths, missing files, directories, symlinks, sensitive files, binary, and oversized files", async () => {
+    const workspace = await makeWorkspace();
+    const outside = await mkdtemp(join(tmpdir(), "forge-delete-outside-"));
+    temporaryRoots.push(outside);
+    await writeFile(join(outside, "outside.txt"), "secret");
+    await mkdir(join(workspace.root, "folder"));
+    await writeFile(join(workspace.root, ".env"), "SECRET=1");
+    await writeFile(join(workspace.root, "target.txt"), "target");
+    await writeFile(join(workspace.root, "binary.bin"), Buffer.from([65, 0, 66]));
+    await writeFile(join(workspace.root, "invalid.txt"), Buffer.from([0xc3, 0x28]));
+    await writeFile(join(workspace.root, "large.txt"), Buffer.alloc(MAX_READ_BYTES + 1, 65));
+    await symlink(join(workspace.root, "target.txt"), join(workspace.root, "file-link.txt"));
+    await symlink(outside, join(workspace.root, "dir-link"));
+
+    const approveAll = { workspace, requestApproval: async () => "approved" as const };
+    const executor = new ToolExecutor(createDefaultToolRegistry());
+
+    const empty = await executor.execute(makeCall("delete_file", { path: "" }), approveAll);
+    expect(empty.ok).toBe(false);
+    expect(JSON.parse(empty.content).error).toContain("Invalid arguments");
+
+    await expect(deleteFileTool.execute({ path: "missing.txt" }, approveAll)).rejects.toThrow();
+    await expect(deleteFileTool.execute({ path: "folder" }, approveAll)).rejects.toThrow("not a regular file");
+    await expect(deleteFileTool.execute({ path: "file-link.txt" }, approveAll)).rejects.toThrow("Symbolic links");
+    await expect(deleteFileTool.execute({ path: "dir-link/outside.txt" }, approveAll)).rejects.toThrow("Symbolic links");
+    await expect(deleteFileTool.execute({ path: "../escape.txt" }, approveAll)).rejects.toThrow("Path traversal");
+    await expect(deleteFileTool.execute({ path: join(outside, "outside.txt") }, approveAll)).rejects.toThrow("Absolute paths");
+    await expect(deleteFileTool.execute({ path: ".env" }, approveAll)).rejects.toThrow("blocked");
+    await expect(deleteFileTool.execute({ path: "binary.bin" }, approveAll)).rejects.toThrow("Binary files");
+    await expect(deleteFileTool.execute({ path: "invalid.txt" }, approveAll)).rejects.toThrow("valid UTF-8");
+    await expect(deleteFileTool.execute({ path: "large.txt" }, approveAll)).rejects.toThrow("read limit");
+
+    expect(await workspace.readTextFile("target.txt")).toBe("target");
+    expect(await readFile(join(workspace.root, ".env"), "utf8")).toBe("SECRET=1");
+  });
+
+  it("refuses stale delete proposals changed during approval or just before unlink", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "stale.txt"), "before");
+
+    await expect(
+      deleteFileTool.execute(
+        { path: "stale.txt" },
+        {
+          workspace,
+          requestApproval: async () => {
+            await writeFile(join(workspace.root, "stale.txt"), "modified during review");
+            return "approved";
+          },
+        },
+      ),
+    ).rejects.toThrow("changed after");
+    expect(await workspace.readTextFile("stale.txt")).toBe("modified during review");
+
+    const proposal = await prepareDelete(workspace, "stale.txt");
+    const originalSnapshot = workspace.readTextSnapshot.bind(workspace);
+    let reads = 0;
+    workspace.readTextSnapshot = async (...args) => {
+      reads += 1;
+      if (reads === 2) await writeFile(join(workspace.root, "stale.txt"), "raced before unlink");
+      return originalSnapshot(...args);
+    };
+
+    await expect(applyFileChange(workspace, proposal)).rejects.toThrow("changed after");
+    expect(await originalSnapshot("stale.txt").then((snapshot) => snapshot.content)).toBe("raced before unlink");
+  });
+
+  it("sanitizes filesystem errors returned by delete_file through the executor", async () => {
+    const workspace = await makeWorkspace();
+    const executor = new ToolExecutor(createDefaultToolRegistry());
+
+    const result = await executor.execute(makeCall("delete_file", { path: "does-not-exist.txt" }), {
+      workspace,
+      requestApproval: async () => "approved",
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.content).not.toContain(workspace.root);
+    expect(result.content).toContain("<workspace>");
+  });
+
+  it("rejects malformed delete proposals lacking an existing file snapshot", async () => {
+    const workspace = await makeWorkspace();
+    await expect(
+      applyFileChange(workspace, {
+        operation: "delete",
+        path: "ghost.txt",
+        before: "",
+        after: "",
+        expected: { kind: "missing" },
+        diff: "",
+      }),
+    ).rejects.toThrow("existing file snapshot");
   });
 });

@@ -21,7 +21,7 @@ export interface AttributionFileRecord {
   path: string;
   classification: AttributionClassification;
   baseline_classification: BaselineClassification;
-  operations: Array<"create" | "edit">;
+  operations: Array<"create" | "edit" | "delete">;
   forge_applied: boolean;
   baseline_fingerprint: string | null;
   resulting_fingerprint: string | null;
@@ -40,7 +40,7 @@ interface BaselineFile {
 }
 
 interface AppliedRecord {
-  operation: "create" | "edit";
+  operation: "create" | "edit" | "delete";
   evidence: AppliedFileEvidence;
   baselineMatch: boolean;
 }
@@ -63,11 +63,15 @@ export class ChangeAttributionTracker {
     return tracker;
   }
 
-  recordApplied(path: string, operation: "create" | "edit", evidence: AppliedFileEvidence, expected: ExpectedFileState): void {
+  recordApplied(path: string, operation: "create" | "edit" | "delete", evidence: AppliedFileEvidence, expected: ExpectedFileState): void {
     const records = this.records.get(path) ?? [];
     const previous = records.at(-1);
     const baselineMatch = previous
-      ? previous.baselineMatch && previous.evidence.verified && expectedMatchesEvidence(expected, previous.evidence)
+      ? previous.baselineMatch && previous.evidence.verified && (
+          previous.operation === "delete"
+            ? expected.kind === "missing"
+            : expectedMatchesEvidence(expected, previous.evidence)
+        )
       : this.expectedMatchesBaseline(path, expected);
     records.push({ operation, evidence: { ...evidence }, baselineMatch });
     this.records.set(path, records);
@@ -98,7 +102,9 @@ export class ChangeAttributionTracker {
       } else if (!latest.evidence.verified || !latest.baselineMatch || baseline.classification === "unknown") {
         classification = "unknown";
       } else {
-        const currentMatches = await this.matchesCurrentState(relativePath, latest.evidence);
+        const currentMatches = latest.operation === "delete"
+          ? await this.matchesDeletedState(relativePath)
+          : await this.matchesCurrentState(relativePath, latest.evidence);
         if (currentMatches === "unknown") classification = "unknown";
         else if (!currentMatches) classification = "modified_after_forge";
         else classification = baseline.classification === "pre_existing" ? "pre_existing" : "forge_applied";
@@ -111,7 +117,7 @@ export class ChangeAttributionTracker {
         operations: records.map((record) => record.operation),
         forge_applied: records.length > 0,
         baseline_fingerprint: baseline.fingerprint,
-        resulting_fingerprint: latest?.evidence.sha256 ?? null,
+        resulting_fingerprint: latest?.operation === "delete" ? null : (latest?.evidence.sha256 ?? null),
       });
     }
     return { task_id: this.taskId, baseline_complete: this.baselineComplete, files };
@@ -194,6 +200,17 @@ export class ChangeAttributionTracker {
         }));
       }
       this.baselineComplete = false;
+    }
+  }
+
+  private async matchesDeletedState(path: string): Promise<boolean | "unknown"> {
+    try {
+      await this.workspace.resolveExisting(path);
+      return false;
+    } catch (error) {
+      if (isMissing(error)) return true;
+      if (error instanceof Error && error.message.includes("Symbolic links")) return false;
+      return "unknown";
     }
   }
 

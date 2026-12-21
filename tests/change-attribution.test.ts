@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { ChangeAttributionTracker } from "../src/tools/change-attribution.js";
 import { editFileTool } from "../src/tools/edit-file.js";
+import { deleteFileTool } from "../src/tools/delete-file.js";
 import { writeFileTool } from "../src/tools/write-file.js";
 import { GitService } from "../src/git/git-service.js";
 import { Workspace } from "../src/tools/workspace.js";
@@ -50,6 +51,10 @@ async function create(context: ToolContext, path: string, content: string, appro
 
 async function edit(context: ToolContext, path: string, old_text: string, new_text: string, approved = true) {
   return editFileTool.execute({ path, old_text, new_text }, { ...context, requestApproval: async () => approved ? "approved" : "rejected" });
+}
+
+async function remove(context: ToolContext, path: string, approved = true) {
+  return deleteFileTool.execute({ path }, { ...context, requestApproval: async () => approved ? "approved" : "rejected" });
 }
 
 function entry(report: Awaited<ReturnType<ChangeAttributionTracker["report"]>>, path: string) {
@@ -262,5 +267,42 @@ describe("task change attribution", () => {
     approve("approved");
     const result = await first;
     expect(entry(result.attribution, "concurrent.txt")?.classification).toBe("forge_applied");
+  });
+
+  it("tracks approved deletions, external recreation, and create-delete-create chains", async () => {
+    const { root, workspace, gitService } = await repo({ "gone.txt": "bye\n", "reborn.txt": "v1\n" });
+    const tracker = await ChangeAttributionTracker.capture(workspace, gitService);
+    const context: ToolContext = { workspace, gitService, changeAttribution: tracker };
+
+    await remove(context, "gone.txt");
+    expect(entry(await tracker.report(), "gone.txt")).toMatchObject({
+      classification: "forge_applied",
+      baseline_classification: "clean",
+      operations: ["delete"],
+      forge_applied: true,
+      resulting_fingerprint: null,
+    });
+
+    await remove(context, "reborn.txt");
+    await writeFile(join(root, "reborn.txt"), "recreated externally\n");
+    expect(entry(await tracker.report(), "reborn.txt")).toMatchObject({
+      classification: "modified_after_forge",
+      operations: ["delete"],
+      forge_applied: true,
+      resulting_fingerprint: null,
+    });
+
+    await create(context, "cycle.txt", "first\n");
+    await remove(context, "cycle.txt");
+    expect(entry(await tracker.report(), "cycle.txt")).toMatchObject({
+      classification: "forge_applied",
+      operations: ["create", "delete"],
+      resulting_fingerprint: null,
+    });
+    await create(context, "cycle.txt", "second\n");
+    const cycle = entry(await tracker.report(), "cycle.txt");
+    expect(cycle?.classification).toBe("forge_applied");
+    expect(cycle?.operations).toEqual(["create", "delete", "create"]);
+    expect(cycle?.resulting_fingerprint).toMatch(/^[a-f0-9]{64}$/);
   });
 });

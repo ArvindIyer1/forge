@@ -103,8 +103,8 @@ describe("provider adapters", () => {
                 id: "prior-provider-call",
                 name: "read_file",
                 args: { path: "README.md" },
-                thoughtSignature: "prior-signature",
               },
+              thoughtSignature: "prior-signature",
             },
           ],
         },
@@ -221,6 +221,193 @@ describe("provider adapters", () => {
     );
   });
 
+  it("turns malformed Groq JSON into a recoverable call and replays valid history JSON", async () => {
+    sdkMocks.groqStream.mockResolvedValueOnce(chunks([{
+      choices: [{ delta: { tool_calls: [{ index: 0, id: "bad-call", function: { name: "read_file", arguments: "{bad" } }] } }],
+    }])).mockResolvedValueOnce(chunks([{ choices: [{ delta: { content: "Recovered." } }] }]));
+    const provider = createProvider(config("groq"));
+    const firstTurn = [];
+    for await (const event of provider.streamTurn([{ role: "user", content: "Read README" }], fileTools)) firstTurn.push(event);
+
+    expect(firstTurn).toMatchObject([{ type: "turn_complete", toolCalls: [{ argumentError: "Tool arguments were not valid JSON.", rawArguments: "{bad" }] }]);
+    const badCall = (firstTurn[0] as Extract<(typeof firstTurn)[number], { type: "turn_complete" }>).toolCalls[0];
+    const history: ChatMessage[] = [
+      { role: "user", content: "Read README" },
+      { role: "assistant", content: "", toolCalls: [badCall] },
+      { role: "tool", toolCallId: badCall.id, providerCallId: badCall.providerCallId, name: badCall.name, content: JSON.stringify({ ok: false, error: badCall.argumentError }) },
+    ];
+    for await (const _event of provider.streamTurn(history, fileTools)) { /* consume recovery response */ }
+
+    const replay = sdkMocks.groqStream.mock.calls[1][0].messages;
+    expect(replay).toEqual(expect.arrayContaining([
+      { role: "assistant", content: null, tool_calls: [{ id: "bad-call", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "bad-call", content: expect.stringContaining("not valid JSON") },
+    ]));
+  });
+
+  it("reads Gemini text directly from parts without touching chunk.text when candidates exist", async () => {
+    const textGetter = vi.fn(() => {
+      throw new Error("chunk.text getter should not be accessed when parts are present");
+    });
+    const chunk = {
+      candidates: [
+        {
+          content: {
+            parts: [
+              { text: "internal reasoning", thought: true },
+              { text: "Checking files. " },
+              {
+                functionCall: { id: "g-call-1", name: "list_files", args: { path: "." } },
+                thoughtSignature: "sig-1",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    Object.defineProperty(chunk, "text", { get: textGetter });
+    sdkMocks.geminiStream.mockResolvedValue(chunks([chunk]));
+
+    const provider = createProvider(config("gemini"));
+    const events = [];
+    for await (const event of provider.streamTurn([{ role: "user", content: "List files" }], fileTools)) {
+      events.push(event);
+    }
+
+    expect(textGetter).not.toHaveBeenCalled();
+    expect(events).toEqual([
+      { type: "text_delta", text: "Checking files. " },
+      {
+        type: "turn_complete",
+        toolCalls: [
+          {
+            id: "g-call-1",
+            providerCallId: "g-call-1",
+            providerMetadata: { thoughtSignature: "sig-1" },
+            name: "list_files",
+            arguments: { path: "." },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("groups multiple Gemini function responses in one user turn and preserves per-part thought signatures", async () => {
+    sdkMocks.geminiStream.mockResolvedValue(chunks([{ candidates: [{ content: { parts: [{ text: "Done." }] } }] }]));
+    const provider = createProvider(config("gemini"));
+    const messages: ChatMessage[] = [
+      { role: "user", content: "Inspect workspace" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "g-call-1",
+            providerCallId: "g-call-1",
+            providerMetadata: { thoughtSignature: "sig-first" },
+            name: "list_files",
+            arguments: { path: "." },
+          },
+          {
+            id: "g-call-2",
+            providerCallId: "g-call-2",
+            name: "read_file",
+            arguments: { path: "README.md" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "g-call-1",
+        providerCallId: "g-call-1",
+        name: "list_files",
+        content: JSON.stringify({ ok: true, result: ["README.md"] }),
+      },
+      {
+        role: "tool",
+        toolCallId: "g-call-2",
+        providerCallId: "g-call-2",
+        name: "read_file",
+        content: JSON.stringify({ ok: true, result: { content: "hello" } }),
+      },
+    ];
+
+    for await (const _event of provider.streamTurn(messages, fileTools)) {
+      // Consume response stream.
+    }
+
+    expect(sdkMocks.geminiStream).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contents: [
+          { role: "user", parts: [{ text: "Inspect workspace" }] },
+          {
+            role: "model",
+            parts: [
+              {
+                functionCall: { id: "g-call-1", name: "list_files", args: { path: "." } },
+                thoughtSignature: "sig-first",
+              },
+              {
+                functionCall: { id: "g-call-2", name: "read_file", args: { path: "README.md" } },
+              },
+            ],
+          },
+          {
+            role: "user",
+            parts: [
+              {
+                functionResponse: {
+                  id: "g-call-1",
+                  name: "list_files",
+                  response: { result: { ok: true, result: ["README.md"] } },
+                },
+              },
+              {
+                functionResponse: {
+                  id: "g-call-2",
+                  name: "read_file",
+                  response: { result: { ok: true, result: { content: "hello" } } },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  });
+
+  it("classifies Gemini 400 validation errors accurately instead of blaming the model", () => {
+    const gemini = createProvider(config("gemini"));
+
+    const missingSignature = gemini.formatError({
+      status: 400,
+      message:
+        "Function call is missing a thought_signature in functionCall parts; missing thought_signature may lead to degraded model performance. key=gemini-secret-key",
+    });
+    expect(missingSignature).toContain("HTTP 400");
+    expect(missingSignature).toContain("thought_signature");
+    expect(missingSignature).not.toContain("Check GEMINI_MODEL");
+    expect(missingSignature).not.toContain("gemini-secret-key");
+
+    const invalidModel404 = gemini.formatError({
+      status: 404,
+      message: "models/gemini-test-model is not found for API version v1beta",
+    });
+    expect(invalidModel404).toContain('could not use model "gemini-test-model"');
+
+    const invalidModel400 = gemini.formatError({
+      status: 400,
+      message: "Invalid model name: gemini-test-model",
+    });
+    expect(invalidModel400).toContain('could not use model "gemini-test-model"');
+
+    const generic400 = gemini.formatError({
+      status: 400,
+      message: "Request contains an invalid argument.",
+    });
+    expect(generic400).toBe("Gemini request failed (HTTP 400): Request contains an invalid argument.");
+  });
+
   it("formats authentication, quota, network, and secret-safe provider errors", () => {
     const groq = createProvider(config("groq"));
     const gemini = createProvider(config("gemini"));
@@ -242,6 +429,7 @@ describe("provider adapters", () => {
     const geminiNames = geminiRequest.config.tools[0].functionDeclarations.map((tool: { name: string }) => tool.name);
     expect(geminiNames).toContain("write_file");
     expect(geminiNames).toContain("edit_file");
+    expect(geminiNames).toContain("delete_file");
 
     sdkMocks.groqStream.mockResolvedValue(chunks([{ choices: [{ delta: {} }] }]));
     const groq = createProvider(config("groq"));
@@ -252,5 +440,6 @@ describe("provider adapters", () => {
     const groqNames = groqRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
     expect(groqNames).toContain("write_file");
     expect(groqNames).toContain("edit_file");
+    expect(groqNames).toContain("delete_file");
   });
 });

@@ -89,7 +89,12 @@ function toGroqMessages(messages: readonly ChatMessage[]): ChatCompletionMessage
                 type: "function" as const,
                 function: {
                   name: call.name,
-                  arguments: call.rawArguments ?? JSON.stringify(call.arguments),
+                  // Never replay malformed provider JSON as assistant history:
+                  // Groq rejects the next request before the model can see the
+                  // tool error. The paired tool result carries the recovery hint.
+                  arguments: call.argumentError
+                    ? JSON.stringify(call.arguments ?? {})
+                    : call.rawArguments ?? JSON.stringify(call.arguments),
                 },
               })),
             }

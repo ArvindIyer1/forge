@@ -37,10 +37,11 @@ The current workspace tools are:
 - `search_files` searches literal text in workspace files.
 - `write_file` proposes creating a new file; it never overwrites an existing path.
 - `edit_file` proposes one exact text replacement and rejects ambiguous matches.
+- `delete_file` proposes deleting an existing UTF-8 text file after explicit approval.
 
-Every create or edit displays a unified diff and requires explicit approval. Enter rejects; type `A` to approve or `R` to reject. Each change requires a separate decision. Ctrl+C cancels a pending approval. Rejected changes are returned to the model without modifying a file.
+Every create, edit, or delete displays a unified diff and requires explicit approval. Enter rejects; type `A` to approve or `R` to reject. Each change requires a separate decision. Ctrl+C cancels a pending approval. Rejected changes are returned to the model without modifying a file.
 
-Workspace tools reject traversal and symbolic links, protect common secret files and generated directories, and apply file, scan, depth, and result limits. New files require an existing parent directory. Edits require one unique exact match. Changes are revalidated after approval and staged through same-directory temporary files before atomic publication where supported. FORGE never runs shell commands.
+Workspace tools reject traversal and symbolic links, protect common secret files and generated directories, and apply file, scan, depth, and result limits. New files require an existing parent directory. Edits require one unique exact match. Deletions require an existing regular UTF-8 file and verify its content hash and identity before unlinking. Changes are revalidated after approval and staged through same-directory temporary files before atomic publication where supported. FORGE never runs shell commands.
 
 ## Run FORGE
 
@@ -52,3 +53,5 @@ pnpm dev
 Enter a task and press Enter. Use `/clear` to reset the conversation, `/exit` to quit, or Ctrl+C to cancel the current task and exit. Run `pnpm build` and then `pnpm start` to use the compiled build.
 
 Automated tests use mocked provider responses and temporary workspaces; they do not contact Gemini or Groq.
+
+hi

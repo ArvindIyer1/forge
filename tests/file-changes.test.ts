@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createUnifiedDiff } from "../src/tools/diff.js";
-import { isProposalCurrent, prepareCreate, prepareEdit } from "../src/tools/file-changes.js";
+import { isProposalCurrent, prepareCreate, prepareDelete, prepareEdit } from "../src/tools/file-changes.js";
 import { Workspace } from "../src/tools/workspace.js";
 
 const temporaryRoots: string[] = [];
@@ -79,5 +79,47 @@ describe("file change preparation", () => {
     expect(diff).toContain("-old");
     expect(diff).toContain("+new");
     expect(diff).toContain(" three");
+  });
+
+  it("prepares a delete proposal with hash, identity, and removal diff without deleting the file", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "remove.txt"), "line one\nline two\n");
+
+    const proposal = await prepareDelete(workspace, "remove.txt");
+
+    expect(proposal).toMatchObject({
+      operation: "delete",
+      path: "remove.txt",
+      before: "line one\nline two\n",
+      after: "",
+      expected: {
+        kind: "file",
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        size: 18,
+      },
+    });
+    expect(proposal.diff).toContain("--- remove.txt\toriginal");
+    expect(proposal.diff).toContain("+++ remove.txt\tproposed");
+    expect(proposal.diff).toContain("-line one");
+    expect(proposal.diff).toContain("-line two");
+    expect(await isProposalCurrent(workspace, proposal)).toBe(true);
+    expect(await workspace.readTextFile("remove.txt")).toBe("line one\nline two\n");
+
+    await writeFile(join(workspace.root, "remove.txt"), "changed externally\n");
+    expect(await isProposalCurrent(workspace, proposal)).toBe(false);
+  });
+
+  it("marks delete proposals stale if the file is removed or replaced externally", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "gone.txt"), "bye\n");
+    const removedProposal = await prepareDelete(workspace, "gone.txt");
+    await rm(join(workspace.root, "gone.txt"));
+    expect(await isProposalCurrent(workspace, removedProposal)).toBe(false);
+
+    await writeFile(join(workspace.root, "replaced.txt"), "same\n");
+    const replacedProposal = await prepareDelete(workspace, "replaced.txt");
+    await rm(join(workspace.root, "replaced.txt"));
+    await writeFile(join(workspace.root, "replaced.txt"), "same\n");
+    expect(await isProposalCurrent(workspace, replacedProposal)).toBe(false);
   });
 });

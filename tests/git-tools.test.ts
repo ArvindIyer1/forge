@@ -181,6 +181,23 @@ describe("read-only Git tools", () => {
     expect(staged.result).toMatchObject({ path: "both.txt", truncated: false });
   });
 
+  it("accepts '.' as the repository root while retaining sensitive-file filtering", async () => {
+    const secret = "ROOT_SCOPED_SECRET_CONTENT";
+    const { root, context } = await makeRepo({ "public.txt": "public before\n", ".env": `${secret}\n` });
+    await writeFile(join(root, "public.txt"), "public after\n");
+    await writeFile(join(root, ".env"), `${secret} changed\n`);
+
+    const diff = await call(context, "git_diff", { path: "." });
+
+    expect(diff.ok).toBe(true);
+    await expect(context.gitService!.validatePath(".")).resolves.toBe(".");
+    expect(diff.result.diff).toContain("public after");
+    expect(JSON.stringify(diff)).not.toContain(secret);
+    expect((await call(context, "git_diff", { path: "../outside" })).ok).toBe(false);
+    expect((await call(context, "git_diff", { path: join(root, "public.txt") })).ok).toBe(false);
+    expect((await call(context, "git_diff", { path: ".env" })).ok).toBe(false);
+  });
+
   it("filters sensitive paths from unfiltered diffs and treats scoped pathspec syntax literally", async () => {
     const { root, context } = await makeRepo({
       ".env": "secret before\n",

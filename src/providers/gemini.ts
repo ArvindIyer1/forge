@@ -43,24 +43,27 @@ export function createGeminiProvider(config: AppConfig): ModelProvider {
       for await (const chunk of response) {
         if (signal?.aborted) throw new Error("Request cancelled.");
 
-        if (chunk.text) {
+        const parts = chunk.candidates?.[0]?.content?.parts;
+        if (parts) {
+          for (const part of parts) {
+            if (typeof part.text === "string" && part.text && !part.thought) {
+              yield { type: "text_delta", text: part.text };
+            }
+            const functionCall = part.functionCall;
+            if (!functionCall) continue;
+            const id = functionCall.id ?? `forge-gemini-call-${generatedId++}`;
+            toolCalls.push({
+              id,
+              ...(functionCall.id ? { providerCallId: functionCall.id } : {}),
+              ...(part.thoughtSignature
+                ? { providerMetadata: { thoughtSignature: part.thoughtSignature } }
+                : {}),
+              name: functionCall.name ?? "",
+              arguments: functionCall.args ?? {},
+            });
+          }
+        } else if (chunk.text) {
           yield { type: "text_delta", text: chunk.text };
-        }
-
-        const parts = chunk.candidates?.[0]?.content?.parts ?? [];
-        for (const part of parts) {
-          const functionCall = part.functionCall;
-          if (!functionCall) continue;
-          const id = functionCall.id ?? `forge-gemini-call-${generatedId++}`;
-          toolCalls.push({
-            id,
-            ...(functionCall.id ? { providerCallId: functionCall.id } : {}),
-            ...(part.thoughtSignature
-              ? { providerMetadata: { thoughtSignature: part.thoughtSignature } }
-              : {}),
-            name: functionCall.name ?? "",
-            arguments: functionCall.args ?? {},
-          });
         }
       }
 
@@ -75,6 +78,7 @@ export function createGeminiProvider(config: AppConfig): ModelProvider {
 
 function toGeminiContents(messages: readonly ChatMessage[]) {
   const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [];
+  let lastWasToolResponse = false;
 
   for (const message of messages) {
     if (message.role === "system") continue;
@@ -86,34 +90,35 @@ function toGeminiContents(messages: readonly ChatMessage[]) {
       } catch {
         // Keep plain text results as text when they are not JSON.
       }
-      contents.push({
-        role: "user",
-        parts: [
-          {
-            functionResponse: {
-              ...(message.providerCallId ? { id: message.providerCallId } : {}),
-              name: message.name,
-              response: { result },
-            },
-          },
-        ],
-      });
+      const functionResponsePart = {
+        functionResponse: {
+          ...(message.providerCallId ? { id: message.providerCallId } : {}),
+          name: message.name,
+          response: { result },
+        },
+      };
+      if (lastWasToolResponse) {
+        contents[contents.length - 1].parts.push(functionResponsePart);
+      } else {
+        contents.push({ role: "user", parts: [functionResponsePart] });
+        lastWasToolResponse = true;
+      }
       continue;
     }
 
+    lastWasToolResponse = false;
     const parts: Array<Record<string, unknown>> = [];
     if (message.content) parts.push({ text: message.content });
     if (message.role === "assistant") {
       for (const toolCall of message.toolCalls ?? []) {
+        const thoughtSignature = getThoughtSignature(toolCall.providerMetadata);
         parts.push({
           functionCall: {
             ...(toolCall.providerCallId ? { id: toolCall.providerCallId } : {}),
             name: toolCall.name,
             args: isObject(toolCall.arguments) ? toolCall.arguments : {},
-            ...(getThoughtSignature(toolCall.providerMetadata)
-              ? { thoughtSignature: getThoughtSignature(toolCall.providerMetadata) }
-              : {}),
           },
+          ...(thoughtSignature ? { thoughtSignature } : {}),
         });
       }
     }
@@ -154,15 +159,30 @@ function formatGeminiError(error: unknown, model: string, apiKey: string): strin
   ) {
     return "Gemini quota or rate limit reached. Check your Google AI Studio usage and try again later.";
   }
-  if (
-    (details.status === 400 || details.status === 404) &&
-    (message.includes("model") || message.includes(model.toLowerCase()))
-  ) {
+  if (isInvalidModelError(details.status, message, model)) {
     return `Gemini could not use model "${model}". Check GEMINI_MODEL in your .env file.`;
   }
   if (isNetworkError(details)) {
     return "Could not connect to Gemini. Check your internet connection and try again.";
   }
 
-  return `Gemini request failed: ${redact(details.message, apiKey)}`;
+  const statusLabel = details.status !== undefined ? ` (HTTP ${details.status})` : "";
+  return `Gemini request failed${statusLabel}: ${redact(details.message, apiKey)}`;
+}
+
+function isInvalidModelError(status: number | undefined, message: string, model: string): boolean {
+  if (status === 404) {
+    return message.includes("model") || message.includes(model.toLowerCase());
+  }
+  if (status === 400) {
+    return (
+      message.includes("invalid model") ||
+      message.includes("unknown model") ||
+      message.includes("model not found") ||
+      message.includes("not found for api version") ||
+      message.includes("not supported for generatecontent") ||
+      message.includes("is not a valid model")
+    );
+  }
+  return false;
 }

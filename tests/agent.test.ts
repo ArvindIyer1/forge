@@ -8,6 +8,10 @@ import type { ChatMessage, ModelProvider, ProviderEvent, ToolCall } from "../src
 import { ToolRegistry } from "../src/tools/registry.js";
 import { Workspace } from "../src/tools/workspace.js";
 import { writeFileTool } from "../src/tools/write-file.js";
+import { deleteFileTool } from "../src/tools/delete-file.js";
+import { editFileTool } from "../src/tools/edit-file.js";
+import { readFileTool } from "../src/tools/read-file.js";
+import { writeFile } from "node:fs/promises";
 
 const temporaryRoots: string[] = [];
 
@@ -63,6 +67,72 @@ function registryWith(...names: string[]) {
 }
 
 describe("Agent loop", () => {
+  it("returns validation failures to the provider and continues after recovery", async () => {
+    const workspace = await makeWorkspace();
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "strict_tool",
+      description: "Strict test tool.",
+      schema: z.object({ path: z.string().min(1) }).strict(),
+      execute: ({ path }) => ({ path }),
+    });
+    const provider = new FakeProvider([
+      [{ type: "turn_complete", toolCalls: [{ id: "bad", name: "strict_tool", arguments: { path: "" } }] }],
+      [{ type: "text_delta", text: "Recovered." }, { type: "turn_complete", toolCalls: [] }],
+    ]);
+    const agent = new Agent(provider, registry, { workspace });
+
+    const result = await agent.runTask("Inspect the root");
+
+    expect(result).toMatchObject({ status: "completed", iterations: 2 });
+    expect(provider.requests[1].messages.at(-1)).toMatchObject({ role: "tool", content: expect.stringContaining("Invalid arguments") });
+  });
+
+  it("stops repeated invalid calls at the configured iteration limit", async () => {
+    const workspace = await makeWorkspace();
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "strict_tool",
+      description: "Strict test tool.",
+      schema: z.object({ path: z.string().min(1) }).strict(),
+      execute: () => "unexpected",
+    });
+    const provider = new FakeProvider([
+      [{ type: "turn_complete", toolCalls: [{ id: "bad-1", name: "strict_tool", arguments: { path: "" } }] }],
+      [{ type: "turn_complete", toolCalls: [{ id: "bad-2", name: "strict_tool", arguments: { path: "" } }] }],
+    ]);
+    const agent = new Agent(provider, registry, { workspace }, { maxIterations: 2 });
+
+    const result = await agent.runTask("Keep trying");
+
+    expect(result).toMatchObject({ status: "iteration_limit", iterations: 2, toolCalls: 1 });
+    expect(provider.requests).toHaveLength(2);
+    expect(agent.history.at(-1)?.role).toBe("tool");
+  });
+
+  it("proposes an approved README edit through the complete tool loop", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(`${workspace.root}/README.md`, "first line\n");
+    const registry = new ToolRegistry();
+    registry.register(readFileTool);
+    registry.register(editFileTool);
+    const provider = new FakeProvider([
+      [{ type: "turn_complete", toolCalls: [{ id: "read-1", name: "read_file", arguments: { path: "README.md" } }] }],
+      [{ type: "turn_complete", toolCalls: [{ id: "edit-1", name: "edit_file", arguments: { path: "README.md", old_text: "first line\n", new_text: "first line\nhi\n" } }] }],
+      [{ type: "text_delta", text: "Added hi." }, { type: "turn_complete", toolCalls: [] }],
+    ]);
+    const agent = new Agent(provider, registry, { workspace });
+    const proposals: string[] = [];
+
+    const result = await agent.runTask("Add hi on the last line of README.md", {
+      requestApproval: async (proposal) => { proposals.push(proposal.path); return "approved"; },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(proposals).toEqual(["README.md"]);
+    expect(await workspace.readTextFile("README.md")).toBe("first line\nhi\n");
+  });
+
   it("executes a tool and continues until the provider returns a final answer", async () => {
     const workspace = await makeWorkspace();
     const provider = new FakeProvider([
@@ -330,6 +400,67 @@ describe("Agent loop", () => {
 
     await expect(task).rejects.toThrow("Cancelled by test");
     await expect(workspace.readTextFile("new.txt")).rejects.toThrow();
+    expect(agent.history).toHaveLength(1);
+  });
+
+  it("handles delete_file approval, rejection, and rejects extra approved flag", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "remove.txt"), "bye\n");
+    const registry = new ToolRegistry();
+    registry.register(deleteFileTool);
+
+    const rejectedProvider = new FakeProvider([
+      [{ type: "turn_complete", toolCalls: [{ id: "del-1", name: "delete_file", arguments: { path: "remove.txt" } }] }],
+      [{ type: "turn_complete", toolCalls: [{ id: "del-2", name: "delete_file", arguments: { path: "remove.txt", approved: true } }] }],
+      [{ type: "text_delta", text: "Kept." }, { type: "turn_complete", toolCalls: [] }],
+    ]);
+    const agent = new Agent(rejectedProvider, registry, { workspace });
+    let prompts = 0;
+
+    await agent.runTask("Delete remove.txt", {
+      requestApproval: async (proposal) => {
+        prompts += 1;
+        expect(proposal.operation).toBe("delete");
+        expect(proposal.path).toBe("remove.txt");
+        return "rejected";
+      },
+    });
+
+    expect(prompts).toBe(1);
+    expect(await workspace.readTextFile("remove.txt")).toBe("bye\n");
+    expect(rejectedProvider.requests[1].messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: JSON.stringify({ ok: true, result: { status: "rejected", path: "remove.txt", operation: "delete" } }),
+    });
+    expect(rejectedProvider.requests[2].messages.at(-1)?.content).toContain("Invalid arguments");
+  });
+
+  it("cancels a pending delete_file approval without deleting the file", async () => {
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "keep.txt"), "stay\n");
+    const registry = new ToolRegistry();
+    registry.register(deleteFileTool);
+    const provider = new FakeProvider([
+      [{ type: "turn_complete", toolCalls: [{ id: "del-1", name: "delete_file", arguments: { path: "keep.txt" } }] }],
+    ]);
+    const agent = new Agent(provider, registry, { workspace });
+    const controller = new AbortController();
+    let started!: () => void;
+    const approvalStarted = new Promise<void>((resolve) => { started = resolve; });
+
+    const task = agent.runTask("Delete keep.txt", {
+      requestApproval: async (_proposal, signal) => {
+        started();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+    }, controller.signal);
+    await approvalStarted;
+    controller.abort(new Error("Delete cancelled."));
+
+    await expect(task).rejects.toThrow("Delete cancelled.");
+    expect(await workspace.readTextFile("keep.txt")).toBe("stay\n");
     expect(agent.history).toHaveLength(1);
   });
 });
