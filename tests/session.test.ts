@@ -33,4 +33,28 @@ describe("ConversationSession", () => {
     session.clear();
     expect(session.history).toEqual([]);
   });
+
+  it("assigns a unique id, tracks metadata, derives title, and round-trips through toStored/fromStored", () => {
+    const first = new ConversationSession({ provider: "gemini", model: "mock", workspaceRoot: "/tmp/ws" });
+    const second = new ConversationSession();
+    expect(first.id).not.toBe(second.id);
+    expect(first.title).toBe("New conversation");
+    expect(first.hasConversationContent()).toBe(false);
+
+    first.append({ role: "system", content: "System" });
+    expect(first.hasConversationContent()).toBe(false);
+
+    first.append({ role: "user", content: "Fix   the failing parser tests" });
+    expect(first.title).toBe("Fix the failing parser tests");
+    expect(first.hasConversationContent()).toBe(true);
+
+    const restored = ConversationSession.fromStored(first.toStored());
+    expect(restored.metadata).toEqual(first.metadata);
+    expect(restored.history).toEqual(first.history);
+
+    // Truncating back to system-only resets the derived title.
+    first.truncate(1);
+    expect(first.title).toBe("New conversation");
+    expect(first.hasConversationContent()).toBe(false);
+  });
 });

@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Agent } from "../agent/agent.js";
 import type { ModelProvider } from "../providers/types.js";
+import { SessionStoreError, type SessionStore } from "../storage/session-store.js";
 import type { ProposedFileChange } from "../tools/file-changes.js";
 import type { ApprovalDecision } from "../tools/types.js";
 import { renderGitToolResult } from "./git-renderers.js";
@@ -10,6 +11,7 @@ import { escapeTerminalControls } from "./terminal-format.js";
 interface TerminalOptions {
   input?: Readable;
   output?: Writable;
+  sessionStore?: SessionStore;
 }
 
 interface LineWaiter {
@@ -19,6 +21,19 @@ interface LineWaiter {
   onAbort?: () => void;
 }
 
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().slice(0, 16).replace("T", " ");
+}
+
+function formatSessionError(error: unknown): string {
+  if (error instanceof SessionStoreError) {
+    return escapeTerminalControls(error.message);
+  }
+  return escapeTerminalControls(error instanceof Error ? error.message : String(error));
+}
+
 export async function startTerminalChat(
   provider: ModelProvider,
   agent: Agent,
@@ -26,6 +41,7 @@ export async function startTerminalChat(
 ): Promise<void> {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
+  const sessionStore = options.sessionStore;
   const isTerminal = Boolean((input as Readable & { isTTY?: boolean }).isTTY);
   const terminal = createInterface({ input, output, terminal: isTerminal });
   const queuedLines: string[] = [];
@@ -33,6 +49,8 @@ export async function startTerminalChat(
   let closed = false;
   let activeController: AbortController | undefined;
   let interrupted = false;
+  let dirty = false;
+  let currentSessionPersisted = false;
 
   const removeWaiter = (waiter: LineWaiter): void => {
     const index = waiters.indexOf(waiter);
@@ -80,6 +98,30 @@ export async function startTerminalChat(
     terminal.close();
   });
 
+  const persistCurrentSession = async (force = false): Promise<boolean> => {
+    if (!sessionStore) return true;
+    if (!force && !dirty) return true;
+    if (!agent.hasConversationContent() && !currentSessionPersisted) return true;
+
+    try {
+      await sessionStore.save(agent.getSessionSnapshot());
+      currentSessionPersisted = true;
+      dirty = false;
+      return true;
+    } catch (error) {
+      output.write(`Warning: could not save session: ${formatSessionError(error)}\n`);
+      return false;
+    }
+  };
+
+  const confirmAction = async (prompt: string): Promise<boolean> => {
+    output.write(prompt);
+    const answer = await nextLine();
+    if (answer === null) return false;
+    const normalized = answer.trim().toLowerCase();
+    return normalized === "y" || normalized === "yes";
+  };
+
   const requestApproval = async (
     proposal: ProposedFileChange,
     signal?: AbortSignal,
@@ -104,7 +146,9 @@ export async function startTerminalChat(
     }
   };
 
-  output.write(`FORGE agent (${provider.id}/${provider.model}). Type /clear to reset or /exit to quit.\n`);
+  output.write(
+    `FORGE agent (${provider.id}/${provider.model}). Commands: /sessions, /resume <id>, /new, /clear, /exit.\n`,
+  );
 
   try {
     while (!interrupted) {
@@ -115,8 +159,97 @@ export async function startTerminalChat(
       if (!message) continue;
       if (message === "/exit") break;
 
+      if (message === "/sessions") {
+        if (!sessionStore) {
+          output.write("Session persistence is not configured.\n");
+          continue;
+        }
+        try {
+          const { sessions, skipped } = await sessionStore.list();
+          if (sessions.length === 0) {
+            output.write("No saved sessions found.\n");
+          } else {
+            output.write("Saved sessions:\n");
+            for (const session of sessions) {
+              const marker = session.id === agent.sessionId ? "*" : " ";
+              const title = escapeTerminalControls(session.title);
+              const timestamp = formatTimestamp(session.updatedAt);
+              const providerInfo = session.provider ? ` [${session.provider}]` : "";
+              output.write(
+                `${marker} ${session.id}  ${timestamp}  (${session.messageCount} msgs)${providerInfo}  ${title}\n`,
+              );
+            }
+          }
+          if (skipped.length > 0) {
+            output.write(`Skipped ${skipped.length} invalid or incompatible session file(s):\n`);
+            for (const item of skipped) {
+              output.write(`  - ${escapeTerminalControls(item.id)}: ${escapeTerminalControls(item.reason)}\n`);
+            }
+          }
+        } catch (error) {
+          output.write(`Could not list sessions: ${formatSessionError(error)}\n`);
+        }
+        continue;
+      }
+
+      if (message === "/resume" || message.startsWith("/resume ")) {
+        if (!sessionStore) {
+          output.write("Session persistence is not configured.\n");
+          continue;
+        }
+        const rawArg = message.slice("/resume".length).trim();
+        if (!rawArg || /\s/.test(rawArg)) {
+          output.write("Usage: /resume <session-id>\n");
+          continue;
+        }
+        try {
+          const resolvedId = await sessionStore.resolveId(rawArg);
+          if (resolvedId === agent.sessionId) {
+            output.write(`Already in session ${resolvedId}.\n`);
+            continue;
+          }
+          const stored = await sessionStore.load(resolvedId);
+          await persistCurrentSession(false);
+          agent.loadSession(stored);
+          currentSessionPersisted = true;
+          dirty = false;
+          const messageCount = stored.messages.filter((item) => item.role !== "system").length;
+          output.write(
+            `Resumed session ${stored.id}: ${escapeTerminalControls(stored.title)} (${messageCount} msgs).\n`,
+          );
+          if (stored.provider && stored.provider !== provider.id) {
+            output.write(
+              `Note: this session was created with ${stored.provider}; continuing with ${provider.id}.\n`,
+            );
+          }
+        } catch (error) {
+          output.write(`Could not resume session: ${formatSessionError(error)}\n`);
+        }
+        continue;
+      }
+
+      if (message === "/new") {
+        await persistCurrentSession(false);
+        const newId = agent.newSession();
+        currentSessionPersisted = false;
+        dirty = false;
+        output.write(`Started new session ${newId}.\n`);
+        continue;
+      }
+
       if (message === "/clear") {
+        if (agent.hasConversationContent()) {
+          const confirmed = await confirmAction("Clear the current conversation? [y/N]: ");
+          if (!confirmed) {
+            output.write("Clear cancelled.\n");
+            continue;
+          }
+        }
         agent.clear();
+        dirty = currentSessionPersisted;
+        if (currentSessionPersisted) {
+          await persistCurrentSession(true);
+        }
         output.write("Conversation cleared.\n");
         continue;
       }
@@ -139,6 +272,8 @@ export async function startTerminalChat(
           },
           controller.signal,
         );
+        dirty = true;
+        await persistCurrentSession(true);
         if (result.status === "iteration_limit") {
           output.write("\nAgent stopped at its iteration limit. Try asking for a narrower task.\n");
         } else {
@@ -155,6 +290,7 @@ export async function startTerminalChat(
       }
     }
   } finally {
+    await persistCurrentSession(false);
     terminal.close();
     output.write("Goodbye!\n");
   }

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "../src/agent/agent.js";
 import { startTerminalChat } from "../src/cli/chat.js";
-import type { ModelProvider, ProviderEvent } from "../src/providers/types.js";
+import type { ChatMessage, ModelProvider, ProviderEvent } from "../src/providers/types.js";
+import { SESSION_SCHEMA_VERSION, SessionStore } from "../src/storage/session-store.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { Workspace } from "../src/tools/workspace.js";
 import { writeFileTool } from "../src/tools/write-file.js";
@@ -300,5 +301,192 @@ describe("terminal Git presentation", () => {
     expect(output.text).toContain("State: clean");
     expect(output.text).toContain("Done.");
     expect(agent.history.some((message) => message.role === "tool" && message.content.includes("\"state\":\"clean\""))).toBe(true);
+  });
+});
+
+class RecordingProvider implements ModelProvider {
+  readonly id = "gemini" as const;
+  readonly model = "mock-model";
+  readonly seenMessages: ChatMessage[][] = [];
+  private count = 0;
+
+  constructor(private readonly reply?: string) {}
+
+  async *streamTurn(messages: readonly ChatMessage[]): AsyncGenerator<ProviderEvent> {
+    this.seenMessages.push(structuredClone([...messages]));
+    this.count += 1;
+    yield { type: "text_delta", text: this.reply ?? `Reply ${this.count}.` };
+    yield { type: "turn_complete", toolCalls: [] };
+  }
+
+  formatError(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function makeSessionDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "forge-cli-sessions-"));
+  temporaryRoots.push(dir);
+  return dir;
+}
+
+describe("terminal session management", () => {
+  it("saves on /exit, lists with /sessions, and resumes after CLI restart with tool history intact", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+
+    // First CLI run: execute a tool call and exit.
+    const registry1 = new ToolRegistry();
+    registry1.register({
+      name: "git_status",
+      description: "fixture",
+      schema: z.object({}).strict(),
+      execute: async () => ({
+        is_repository: true, state: "clean", current_branch: "main", upstream: null,
+        detached: false, unborn: false, staged: [], unstaged: [], untracked: [], truncated: false,
+      }),
+    });
+    const provider1 = new GitStatusProvider();
+    const agent1 = new Agent(provider1, registry1, { workspace });
+    const firstSessionId = agent1.sessionId;
+    const input1 = new PassThrough();
+    const output1 = new CaptureOutput();
+    const run1 = startTerminalChat(provider1, agent1, { input: input1, output: output1, sessionStore: store });
+
+    input1.write("check repo status\n");
+    await waitForOutput(output1, "Done.");
+    input1.write("/exit\n");
+    await run1;
+
+    // Second CLI run (simulated restart) with a fresh Agent and SessionStore.
+    const store2 = new SessionStore({ directory: sessionDir });
+    const provider2 = new RecordingProvider("Still clean.");
+    const agent2 = new Agent(provider2, new ToolRegistry(), { workspace });
+    const input2 = new PassThrough();
+    const output2 = new CaptureOutput();
+    const run2 = startTerminalChat(provider2, agent2, { input: input2, output: output2, sessionStore: store2 });
+
+    // Write a corrupted session file to verify /sessions skips it cleanly.
+    await writeFile(join(sessionDir, "corrupted.json"), "{not json");
+    await writeFile(
+      join(sessionDir, "future.json"),
+      JSON.stringify({ schemaVersion: SESSION_SCHEMA_VERSION + 1, id: "future" }),
+    );
+
+    input2.write("/sessions\n");
+    await waitForOutput(output2, firstSessionId);
+    expect(output2.text).toContain("check repo status");
+    expect(output2.text).toContain("Skipped 2 invalid or incompatible session file(s)");
+
+    input2.write(`/resume ${firstSessionId.slice(0, 8)}\n`);
+    await waitForOutput(output2, `Resumed session ${firstSessionId}`);
+
+    input2.write("remind me what you saw\n");
+    await waitForOutput(output2, "Still clean.");
+    input2.write("/exit\n");
+    await run2;
+
+    // Provider in restarted process received prior user, assistant tool call, and tool result.
+    const resumedMessages = provider2.seenMessages[0];
+    expect(resumedMessages.some((m) => m.role === "user" && m.content === "check repo status")).toBe(true);
+    expect(resumedMessages.some((m) => m.role === "assistant" && m.toolCalls?.[0]?.name === "git_status")).toBe(true);
+    expect(resumedMessages.some((m) => m.role === "tool" && m.content.includes("\"state\":\"clean\""))).toBe(true);
+  });
+
+  it("handles missing, corrupted, and incompatible /resume targets without losing the active session", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    await writeFile(join(sessionDir, "bad-file.json"), "{broken");
+    await writeFile(join(sessionDir, "old-ver.json"), JSON.stringify({ schemaVersion: 0, id: "old-ver" }));
+
+    const provider = new RecordingProvider("Kept context.");
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const originalId = agent.sessionId;
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    input.write("hello world\n");
+    await waitForOutput(output, "Kept context.");
+
+    input.write("/resume\n");
+    await waitForOutput(output, "Usage: /resume <session-id>");
+
+    input.write("/resume missing-id\n");
+    await waitForOutput(output, "Could not resume session:");
+
+    input.write("/resume bad-file\n");
+    await waitForOutput(output, "invalid JSON");
+
+    input.write("/resume old-ver\n");
+    await waitForOutput(output, "Unsupported session schema version");
+
+    expect(agent.sessionId).toBe(originalId);
+    expect(agent.history.some((m) => m.role === "user" && m.content === "hello world")).toBe(true);
+
+    input.write("/exit\n");
+    await running;
+  });
+
+  it("supports /new to isolate sessions and requires confirmation for /clear when non-empty", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    const provider = new RecordingProvider();
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const firstId = agent.sessionId;
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    input.write("session one topic\n");
+    await waitForOutput(output, "Reply 1.");
+
+    // Cancel /clear with default Enter (no).
+    input.write("/clear\n");
+    await waitForOutput(output, "Clear the current conversation? [y/N]: ");
+    input.write("\n");
+    await waitForOutput(output, "Clear cancelled.");
+    expect(agent.hasConversationContent()).toBe(true);
+
+    // /new saves the first session and creates an isolated second session.
+    input.write("/new\n");
+    await waitForOutput(output, "Started new session ");
+    const secondId = agent.sessionId;
+    expect(secondId).not.toBe(firstId);
+    expect(agent.hasConversationContent()).toBe(false);
+
+    // Confirm /clear on a non-empty second session.
+    input.write("session two topic\n");
+    await waitForOutput(output, "Reply 2.");
+    const promptCountBefore = output.text.split("Clear the current conversation? [y/N]: ").length;
+    input.write("/clear\n");
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (output.text.split("Clear the current conversation? [y/N]: ").length > promptCountBefore) {
+          clearTimeout(timeout);
+          output.off("captured", check);
+          resolve();
+        }
+      };
+      const timeout = setTimeout(() => {
+        output.off("captured", check);
+        reject(new Error("Timed out waiting for second /clear confirmation prompt"));
+      }, 2000);
+      output.on("captured", check);
+      check();
+    });
+    input.write("y\n");
+    await waitForOutput(output, "Conversation cleared.");
+    expect(agent.hasConversationContent()).toBe(false);
+
+    // First session remains intact on disk.
+    const savedFirst = await store.load(firstId);
+    expect(savedFirst.title).toBe("session one topic");
+
+    input.write("/exit\n");
+    await running;
   });
 });

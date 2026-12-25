@@ -6,11 +6,13 @@ import { Agent } from "./agent/agent.js";
 import { createDefaultToolRegistry } from "./tools/create-default.js";
 import { Workspace } from "./tools/workspace.js";
 import { GitService } from "./git/git-service.js";
+import { SessionStore } from "./storage/session-store.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const provider = createProvider(config);
   const workspace = await Workspace.create(config.workspaceRoot);
+  const sessionStore = new SessionStore({ secrets: [config.apiKey] });
   let gitService: GitService | null = null;
   let gitServiceError: string | undefined;
   try {
@@ -20,7 +22,7 @@ async function main(): Promise<void> {
   }
   const agent = new Agent(provider, createDefaultToolRegistry(), { workspace, gitService, gitServiceError });
 
-  await startTerminalChat(provider, agent);
+  await startTerminalChat(provider, agent, { sessionStore });
 }
 
 main().catch((error: unknown) => {
