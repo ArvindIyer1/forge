@@ -1,6 +1,10 @@
 import { ConversationSession } from "../conversation/session.js";
 import type { ModelProvider, ToolCall } from "../providers/types.js";
-import type { StoredSession } from "../storage/session-store.js";
+import {
+  validateStoredSession,
+  type SessionMetadata,
+  type StoredSession,
+} from "../storage/session-store.js";
 import type { ToolContext } from "../tools/types.js";
 import { ToolExecutor } from "../tools/executor.js";
 import { ToolRegistry } from "../tools/registry.js";
@@ -54,12 +58,21 @@ export class Agent {
     return this.session.title;
   }
 
+  get sessionMetadata(): SessionMetadata {
+    return this.session.metadata;
+  }
+
   hasConversationContent(): boolean {
     return this.session.hasConversationContent();
   }
 
   getSessionSnapshot(): StoredSession {
     return this.session.toStored();
+  }
+
+  renameSession(title: string): string {
+    if (this.taskActive) throw new Error("Cannot rename the session while a task is running.");
+    return this.session.rename(title);
   }
 
   newSession(): string {
@@ -70,16 +83,10 @@ export class Agent {
 
   loadSession(stored: StoredSession): void {
     if (this.taskActive) throw new Error("Cannot switch sessions while a task is running.");
-    const restored = ConversationSession.fromStored(stored);
-    if (!restored.history.some((message) => message.role === "system")) {
-      const withSystem = this.createFreshSessionWithMetadata(stored);
-      for (const message of restored.history) {
-        withSystem.append(message);
-      }
-      this.session = withSystem;
-      return;
-    }
-    this.session = restored;
+    const validated = validateStoredSession(stored);
+    this.session = ConversationSession.fromStored(validated, {
+      defaultSystemPrompt: SYSTEM_PROMPT,
+    });
   }
 
   clear(): void {
@@ -98,20 +105,6 @@ export class Agent {
     return session;
   }
 
-  private createFreshSessionWithMetadata(stored: StoredSession): ConversationSession {
-    const session = new ConversationSession({
-      id: stored.id,
-      title: stored.title,
-      createdAt: stored.createdAt,
-      updatedAt: stored.updatedAt,
-      provider: stored.provider,
-      model: stored.model,
-      workspaceRoot: stored.workspaceRoot,
-    });
-    session.append({ role: "system", content: SYSTEM_PROMPT });
-    return session;
-  }
-
   async runTask(
     task: string,
     callbacks: AgentCallbacks = {},
@@ -119,7 +112,7 @@ export class Agent {
   ): Promise<AgentResult> {
     if (this.taskActive) throw new Error("This agent is already running a task.");
     this.taskActive = true;
-    const startingHistoryLength = this.session.history.length;
+    const checkpoint = this.session.checkpoint();
     let attribution: ChangeAttributionTracker | undefined;
     let totalToolCalls = 0;
 
@@ -219,7 +212,7 @@ export class Agent {
         },
       };
     } catch (error) {
-      this.session.truncate(startingHistoryLength);
+      this.session.restore(checkpoint);
       throw error;
     } finally {
       if (attribution) {

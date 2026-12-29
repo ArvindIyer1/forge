@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import type { AppConfig } from "../config/env.js";
 import { getErrorDetails, isNetworkError, redact } from "./error-utils.js";
@@ -38,7 +39,6 @@ export function createGeminiProvider(config: AppConfig): ModelProvider {
       });
 
       const toolCalls: ToolCall[] = [];
-      let generatedId = 0;
 
       for await (const chunk of response) {
         if (signal?.aborted) throw new Error("Request cancelled.");
@@ -51,7 +51,7 @@ export function createGeminiProvider(config: AppConfig): ModelProvider {
             }
             const functionCall = part.functionCall;
             if (!functionCall) continue;
-            const id = functionCall.id ?? `forge-gemini-call-${generatedId++}`;
+            const id = functionCall.id ?? `forge-gemini-call-${randomUUID()}`;
             toolCalls.push({
               id,
               ...(functionCall.id ? { providerCallId: functionCall.id } : {}),

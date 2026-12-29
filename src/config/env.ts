@@ -7,9 +7,10 @@ export interface AppConfig {
   apiKey: string;
   model: string;
   workspaceRoot: string;
+  sessionsDir?: string;
 }
 
-const providerSchema = z.enum(["gemini", "groq"]);
+export const providerSchema = z.enum(["gemini", "groq"]);
 const requiredValue = z.string().trim().min(1);
 
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -43,5 +44,35 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): AppCon
     throw new Error("FORGE_WORKSPACE must be a non-empty directory path.");
   }
 
-  return { provider, ...values.data, workspaceRoot: resolve(workspace.data) };
+  let sessionsDir: string | undefined;
+  if (environment.FORGE_SESSIONS_DIR !== undefined) {
+    const parsedSessionsDir = requiredValue.safeParse(environment.FORGE_SESSIONS_DIR);
+    if (!parsedSessionsDir.success) {
+      throw new Error("FORGE_SESSIONS_DIR must be a non-empty directory path.");
+    }
+    sessionsDir = resolve(parsedSessionsDir.data);
+  }
+
+  return {
+    provider,
+    ...values.data,
+    workspaceRoot: resolve(workspace.data),
+    ...(sessionsDir !== undefined ? { sessionsDir } : {}),
+  };
+}
+
+/** Collect all configured provider secrets (active and inactive) for session redaction. */
+export function collectConfiguredSecrets(
+  config: AppConfig,
+  environment: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const candidates = [config.apiKey, environment.GEMINI_API_KEY, environment.GROQ_API_KEY];
+  const secrets = new Set<string>();
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || candidate.length === 0) continue;
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0) secrets.add(trimmed);
+    if (candidate !== trimmed) secrets.add(candidate);
+  }
+  return [...secrets];
 }

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PassThrough, Writable } from "node:stream";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { Agent } from "../src/agent/agent.js";
 import { startTerminalChat } from "../src/cli/chat.js";
 import type { ChatMessage, ModelProvider, ProviderEvent } from "../src/providers/types.js";
-import { SESSION_SCHEMA_VERSION, SessionStore } from "../src/storage/session-store.js";
+import {
+  DEFAULT_SESSION_TITLE,
+  SESSION_SCHEMA_VERSION,
+  SessionStore,
+  SessionStoreError,
+} from "../src/storage/session-store.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { Workspace } from "../src/tools/workspace.js";
 import { writeFileTool } from "../src/tools/write-file.js";
@@ -486,7 +491,303 @@ describe("terminal session management", () => {
     const savedFirst = await store.load(firstId);
     expect(savedFirst.title).toBe("session one topic");
 
+    // Second session is overwritten as empty on disk with the same session ID.
+    const savedSecond = await store.load(secondId);
+    expect(savedSecond.id).toBe(secondId);
+    expect(savedSecond.title).toBe(DEFAULT_SESSION_TITLE);
+    expect(savedSecond.messages.filter((m) => m.role !== "system")).toEqual([]);
+
     input.write("/exit\n");
     await running;
+  });
+
+  it("supports /rename with validation, immediate persistence, and rollback on save failure", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    const provider = new RecordingProvider("Hello.");
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const sessionId = agent.sessionId;
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    input.write("/rename\n");
+    await waitForOutput(output, "Usage: /rename <title>");
+
+    input.write(`/rename ${"a".repeat(201)}\n`);
+    await waitForOutput(output, "Could not rename session:");
+
+    input.write("first question\n");
+    await waitForOutput(output, "Hello.");
+
+    input.write("/rename   Sprint\t42 \u001b[31mplan\u001b[0m  \n");
+    await waitForOutput(output, `Renamed session ${sessionId}:`);
+    expect(output.text).not.toContain("\u001b");
+    expect(output.text).toContain("␛[31mplan␛[0m");
+
+    const renamed = await store.load(sessionId);
+    expect(renamed.id).toBe(sessionId);
+    expect(renamed.title).toBe("Sprint 42 \u001b[31mplan\u001b[0m");
+    expect(renamed.messages.some((m) => m.role === "user" && m.content === "first question")).toBe(true);
+
+    // Simulate persistence failure during /rename: title must roll back consistently.
+    const saveSpy = vi
+      .spyOn(store, "save")
+      .mockRejectedValueOnce(new SessionStoreError("IO_ERROR", "Disk full."));
+    input.write("/rename Unsaved title\n");
+    await waitForOutput(output, "Could not save renamed session: Disk full.. Title was not changed.");
+    saveSpy.mockRestore();
+
+    expect(agent.sessionTitle).toBe("Sprint 42 \u001b[31mplan\u001b[0m");
+    expect((await store.load(sessionId)).title).toBe("Sprint 42 \u001b[31mplan\u001b[0m");
+
+    input.write("/exit\n");
+    await running;
+  });
+
+  it("supports /delete with confirmation, active-session protection, and unreadable file cleanup", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    const now = new Date().toISOString();
+    await store.save({
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "old-session-1234",
+      title: "Old task",
+      createdAt: now,
+      updatedAt: now,
+      provider: "gemini",
+      model: "mock-model",
+      workspaceRoot: workspace.root,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "old" },
+      ],
+    });
+    await writeFile(join(sessionDir, "corrupt-del.json"), "{broken json");
+
+    const provider = new RecordingProvider("Active reply.");
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const activeId = agent.sessionId;
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    input.write("active topic\n");
+    await waitForOutput(output, "Active reply.");
+
+    input.write("/delete\n");
+    await waitForOutput(output, "Usage: /delete <session-id>");
+
+    input.write("/delete ../escape\n");
+    await waitForOutput(output, "Invalid session ID");
+
+    input.write("/delete missing-session\n");
+    await waitForOutput(output, "was not found");
+
+    input.write(`/delete ${activeId}\n`);
+    await waitForOutput(output, "Cannot delete the currently active session.");
+    expect(await store.exists(activeId)).toBe(true);
+
+    // Cancel deletion with Enter.
+    input.write("/delete old-session\n");
+    await waitForOutput(output, 'Delete session old-session-1234 ("Old task")? [y/N]: ');
+    input.write("\n");
+    await waitForOutput(output, "Delete cancelled.");
+    expect(await store.exists("old-session-1234")).toBe(true);
+
+    // Confirm deletion with y.
+    input.write("/delete old-session-1234\n");
+    await waitForOutput(output, "Delete cancelled.");
+    const deletePrompts = output.text.split("Delete session old-session-1234").length;
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (output.text.split("Delete session old-session-1234").length > deletePrompts) {
+          clearTimeout(timeout);
+          output.off("captured", check);
+          resolve();
+        }
+      };
+      const timeout = setTimeout(() => {
+        output.off("captured", check);
+        reject(new Error("Timed out waiting for second /delete prompt"));
+      }, 2000);
+      output.on("captured", check);
+      check();
+    });
+    input.write("y\n");
+    await waitForOutput(output, "Deleted session old-session-1234.");
+    expect(await store.exists("old-session-1234")).toBe(false);
+
+    // Delete corrupted/unreadable session file by exact ID.
+    input.write("/delete corrupt-del\n");
+    await waitForOutput(output, "Delete unreadable session corrupt-del");
+    input.write("y\n");
+    await waitForOutput(output, "Deleted session corrupt-del.");
+    expect(await store.exists("corrupt-del")).toBe(false);
+
+    input.write("/exit\n");
+    await running;
+  });
+
+  it("filters /sessions by current workspace by default and supports /sessions --all", async () => {
+    const workspace = await makeWorkspace();
+    const otherWorkspace = "/tmp/other-repo-\u001b[32mname";
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    const now = new Date().toISOString();
+
+    await store.save({
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "other-ws-1",
+      title: "Other repo session",
+      createdAt: now,
+      updatedAt: now,
+      provider: "gemini",
+      model: "older-model",
+      workspaceRoot: otherWorkspace,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "other" },
+      ],
+    });
+    await store.save({
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "no-ws-1",
+      title: "Legacy session",
+      createdAt: now,
+      updatedAt: now,
+      provider: "gemini",
+      model: "mock-model",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "legacy" },
+      ],
+    });
+
+    const provider = new RecordingProvider("Here.");
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    input.write("/sessions badflag\n");
+    await waitForOutput(output, "Usage: /sessions [--all]");
+
+    // No sessions in current workspace yet.
+    input.write("/sessions\n");
+    await waitForOutput(output, "No saved sessions found for this workspace. Use /sessions --all");
+    expect(output.text).not.toContain("other-ws-1");
+
+    // --all shows other and unknown workspace sessions with escaped control chars.
+    input.write("/sessions --all\n");
+    await waitForOutput(output, "no-ws-1");
+    expect(output.text).toContain("other-ws-1");
+    expect(output.text).toContain("[other: /tmp/other-repo-␛[32mname]");
+    expect(output.text).toContain("[unknown workspace]");
+    expect(output.text).not.toContain("\u001b");
+
+    // Resuming another workspace's session prints model and workspace warnings,
+    // and /sessions still filters by the CLI's active workspace.
+    input.write("/resume other-ws-1\n");
+    await waitForOutput(output, "Resumed session other-ws-1");
+    expect(output.text).toContain("created with model older-model; continuing with mock-model");
+    expect(output.text).toContain("created for workspace /tmp/other-repo-␛[32mname");
+
+    input.write("/sessions\n");
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (output.text.split("No saved sessions found for this workspace.").length >= 3) {
+          clearTimeout(timeout);
+          output.off("captured", check);
+          resolve();
+        }
+      };
+      const timeout = setTimeout(() => {
+        output.off("captured", check);
+        reject(new Error("Timed out waiting for second /sessions empty-workspace message"));
+      }, 2000);
+      output.on("captured", check);
+      check();
+    });
+
+    input.write("/exit\n");
+    await running;
+  });
+
+  it("refuses /new and /resume when saving the active unsaved session fails", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await makeSessionDir();
+    const store = new SessionStore({ directory: sessionDir });
+    const now = new Date().toISOString();
+    await store.save({
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "target-session",
+      title: "Target",
+      createdAt: now,
+      updatedAt: now,
+      provider: "gemini",
+      model: "mock-model",
+      workspaceRoot: workspace.root,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "target" },
+      ],
+    });
+
+    const provider = new RecordingProvider("Important reply.");
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const originalId = agent.sessionId;
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const running = startTerminalChat(provider, agent, { input, output, sessionStore: store });
+
+    // Force all saves to fail so the completed turn remains unsaved (dirty).
+    const saveSpy = vi
+      .spyOn(store, "save")
+      .mockRejectedValue(new SessionStoreError("IO_ERROR", "Permission denied."));
+
+    input.write("unsaved work\n");
+    await waitForOutput(output, "Warning: could not save session: Permission denied.");
+
+    input.write("/new extra\n");
+    await waitForOutput(output, "Usage: /new");
+
+    input.write("/clear extra\n");
+    await waitForOutput(output, "Usage: /clear");
+
+    input.write("/new\n");
+    await waitForOutput(output, "Keeping the current session active because it could not be saved.");
+    expect(agent.sessionId).toBe(originalId);
+    expect(agent.history.some((m) => m.content === "unsaved work")).toBe(true);
+
+    input.write("/resume target-session\n");
+    // Wait for the second refusal message after /resume.
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (output.text.split("Keeping the current session active").length >= 3) {
+          clearTimeout(timeout);
+          output.off("captured", check);
+          resolve();
+        }
+      };
+      const timeout = setTimeout(() => {
+        output.off("captured", check);
+        reject(new Error("Timed out waiting for /resume save-failure refusal"));
+      }, 2000);
+      output.on("captured", check);
+      check();
+    });
+    expect(agent.sessionId).toBe(originalId);
+    expect(agent.history.some((m) => m.content === "unsaved work")).toBe(true);
+
+    // Restore saving so /exit can persist cleanly.
+    saveSpy.mockRestore();
+    input.write("/exit\n");
+    await running;
+
+    const saved = await store.load(originalId);
+    expect(saved.messages.some((m) => m.content === "unsaved work")).toBe(true);
   });
 });

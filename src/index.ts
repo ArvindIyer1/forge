@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { loadConfig } from "./config/env.js";
+import { collectConfiguredSecrets, loadConfig } from "./config/env.js";
 import { startTerminalChat } from "./cli/chat.js";
 import { createProvider } from "./providers/factory.js";
 import { Agent } from "./agent/agent.js";
@@ -12,7 +12,10 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const provider = createProvider(config);
   const workspace = await Workspace.create(config.workspaceRoot);
-  const sessionStore = new SessionStore({ secrets: [config.apiKey] });
+  const sessionStore = new SessionStore({
+    ...(config.sessionsDir ? { directory: config.sessionsDir } : {}),
+    secrets: collectConfiguredSecrets(config),
+  });
   let gitService: GitService | null = null;
   let gitServiceError: string | undefined;
   try {

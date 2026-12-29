@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import Groq from "groq-sdk";
 import type {
   ChatCompletionMessageParam,
@@ -15,7 +16,6 @@ interface PendingToolCall {
 
 export function createGroqProvider(config: AppConfig): ModelProvider {
   const groq = new Groq({ apiKey: config.apiKey });
-  let generatedId = 0;
 
   return {
     id: "groq",
@@ -57,7 +57,7 @@ export function createGroqProvider(config: AppConfig): ModelProvider {
 
       const toolCalls = [...pendingCalls.entries()]
         .sort(([left], [right]) => left - right)
-        .map(([index, call]) => normalizeGroqToolCall(index, call, () => generatedId++));
+        .map(([index, call]) => normalizeGroqToolCall(index, call));
 
       yield { type: "turn_complete", toolCalls };
     },
@@ -120,10 +120,9 @@ function toGroqTools(tools: readonly ToolDefinition[]): ChatCompletionTool[] {
 function normalizeGroqToolCall(
   index: number,
   call: PendingToolCall,
-  nextId: () => number,
 ): ToolCall {
   const rawArguments = call.arguments || "{}";
-  const id = call.id ?? `groq-call-${nextId()}`;
+  const id = call.id ?? `groq-call-${randomUUID()}`;
   try {
     return {
       id,

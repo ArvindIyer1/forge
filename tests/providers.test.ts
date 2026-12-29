@@ -3,6 +3,7 @@ import type { AppConfig } from "../src/config/env.js";
 import { createProvider } from "../src/providers/factory.js";
 import type { ChatMessage, ToolDefinition } from "../src/providers/types.js";
 import { createDefaultToolRegistry } from "../src/tools/create-default.js";
+import { SESSION_SCHEMA_VERSION, validateStoredSession } from "../src/storage/session-store.js";
 
 const sdkMocks = vi.hoisted(() => ({
   geminiStream: vi.fn(),
@@ -441,5 +442,120 @@ describe("provider adapters", () => {
     expect(groqNames).toContain("write_file");
     expect(groqNames).toContain("edit_file");
     expect(groqNames).toContain("delete_file");
+  });
+
+  it("generates unique fallback tool call IDs across Gemini turns without collisions", async () => {
+    const provider = createProvider(config("gemini"));
+    const callIds: string[] = [];
+
+    for (let turn = 0; turn < 2; turn += 1) {
+      sdkMocks.geminiStream.mockResolvedValueOnce(
+        chunks([
+          {
+            candidates: [
+              {
+                content: {
+                  parts: [{ functionCall: { name: "read_file", args: { path: "README.md" } } }],
+                },
+              },
+            ],
+          },
+        ]),
+      );
+
+      for await (const event of provider.streamTurn([{ role: "user", content: "Read README" }], fileTools)) {
+        if (event.type === "turn_complete") {
+          expect(event.toolCalls).toHaveLength(1);
+          expect(event.toolCalls[0].providerCallId).toBeUndefined();
+          callIds.push(event.toolCalls[0].id);
+        }
+      }
+    }
+
+    expect(callIds).toHaveLength(2);
+    expect(callIds[0]).not.toBe(callIds[1]);
+    expect(callIds[0]).toMatch(/^forge-gemini-call-[0-9a-f-]{36}$/);
+    expect(callIds[1]).toMatch(/^forge-gemini-call-[0-9a-f-]{36}$/);
+
+    const now = new Date().toISOString();
+    expect(() =>
+      validateStoredSession({
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        id: "gemini-fallback-ids",
+        title: "Fallback IDs",
+        createdAt: now,
+        updatedAt: now,
+        provider: "gemini",
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "Read twice" },
+          { role: "assistant", content: "", toolCalls: [{ id: callIds[0], name: "read_file", arguments: { path: "README.md" } }] },
+          { role: "tool", toolCallId: callIds[0], name: "read_file", content: "{\"ok\":true}" },
+          { role: "assistant", content: "", toolCalls: [{ id: callIds[1], name: "read_file", arguments: { path: "README.md" } }] },
+          { role: "tool", toolCallId: callIds[1], name: "read_file", content: "{\"ok\":true}" },
+        ],
+      }),
+    ).not.toThrow();
+  });
+
+  it("generates unique fallback tool call IDs across Groq provider instances", async () => {
+    const callIds: string[] = [];
+
+    for (let restart = 0; restart < 2; restart += 1) {
+      const provider = createProvider(config("groq"));
+      sdkMocks.groqStream.mockResolvedValueOnce(
+        chunks([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [{ index: 0, function: { name: "read_file", arguments: '{"path":"README.md"}' } }],
+                },
+              },
+            ],
+          },
+        ]),
+      );
+
+      for await (const event of provider.streamTurn([{ role: "user", content: "Read README" }], fileTools)) {
+        if (event.type === "turn_complete") {
+          expect(event.toolCalls).toHaveLength(1);
+          callIds.push(event.toolCalls[0].id);
+        }
+      }
+    }
+
+    expect(callIds).toHaveLength(2);
+    expect(callIds[0]).not.toBe(callIds[1]);
+    expect(callIds[0]).toMatch(/^groq-call-[0-9a-f-]{36}$/);
+    expect(callIds[1]).toMatch(/^groq-call-[0-9a-f-]{36}$/);
+
+    const now = new Date().toISOString();
+    expect(() =>
+      validateStoredSession({
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        id: "groq-fallback-ids",
+        title: "Fallback IDs",
+        createdAt: now,
+        updatedAt: now,
+        provider: "groq",
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "Read twice" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: callIds[0], providerCallId: callIds[0], name: "read_file", arguments: { path: "README.md" } }],
+          },
+          { role: "tool", toolCallId: callIds[0], providerCallId: callIds[0], name: "read_file", content: "{\"ok\":true}" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: callIds[1], providerCallId: callIds[1], name: "read_file", arguments: { path: "README.md" } }],
+          },
+          { role: "tool", toolCallId: callIds[1], providerCallId: callIds[1], name: "read_file", content: "{\"ok\":true}" },
+        ],
+      }),
+    ).not.toThrow();
   });
 });

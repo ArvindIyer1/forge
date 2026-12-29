@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationSession } from "../src/conversation/session.js";
@@ -401,6 +401,7 @@ describe("SessionStore", () => {
       makeStoredSession({
         id: "concurrent-1",
         title: `Update ${index}`,
+        createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
         messages: [
           { role: "system", content: "sys" },
@@ -459,6 +460,47 @@ describe("SessionStore", () => {
     expect(raw).toContain("[redacted]");
   });
 
+  it("redacts secrets in providerMetadata, workspaceRoot, and overlapping secret values", async () => {
+    const dir = await makeTempDir();
+    const shortSecret = "sk-abc";
+    const longSecret = "sk-abc-12345";
+    const store = new SessionStore({ directory: dir, secrets: [shortSecret, longSecret] });
+
+    const original = makeStoredSession({
+      id: "redact-meta",
+      workspaceRoot: `/tmp/projects/${longSecret}`,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: `Inspect ${longSecret}` },
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            {
+              id: "call-1",
+              name: "read_file",
+              arguments: { note: shortSecret },
+              providerMetadata: { thoughtSignature: `sig-${longSecret}`, nested: [shortSecret] },
+            },
+          ],
+        },
+        { role: "tool", toolCallId: "call-1", name: "read_file", content: "{\"ok\":true}" },
+      ],
+    });
+
+    await store.save(original);
+    const raw = await readFile(join(dir, "redact-meta.json"), "utf8");
+    expect(raw).not.toContain(shortSecret);
+    expect(raw).not.toContain(longSecret);
+    expect(raw).not.toContain("[redacted]-12345");
+    expect(raw).toContain("sig-[redacted]");
+    expect(raw).toContain("/tmp/projects/[redacted]");
+
+    // Original in-memory object was not mutated.
+    expect(original.workspaceRoot).toBe(`/tmp/projects/${longSecret}`);
+    expect((original.messages[2] as { toolCalls: Array<{ providerMetadata: { thoughtSignature: string } }> }).toolCalls[0].providerMetadata.thoughtSignature).toBe(`sig-${longSecret}`);
+  });
+
   it("refuses symlinked session files and directories", async () => {
     const dir = await makeTempDir();
     const outsideDir = await makeTempDir();
@@ -474,5 +516,221 @@ describe("SessionStore", () => {
     await symlink(dir, linkDir);
     const linkedStore = new SessionStore({ directory: linkDir });
     await expect(linkedStore.list()).rejects.toMatchObject({ code: "IO_ERROR" });
+    await expect(linkedStore.delete("linked")).rejects.toMatchObject({ code: "IO_ERROR" });
+  });
+
+  it("validates constructor limits", () => {
+    expect(() => new SessionStore({ maxSessionBytes: 0 })).toThrow("maxSessionBytes");
+    expect(() => new SessionStore({ maxSessionBytes: 1.5 })).toThrow("maxSessionBytes");
+    expect(() => new SessionStore({ maxListedSessions: 0 })).toThrow("maxListedSessions");
+    expect(() => new SessionStore({ maxListedSessions: -3 })).toThrow("maxListedSessions");
+  });
+
+  it("deletes sessions safely and rejects missing, invalid, symlink, or directory targets", async () => {
+    const dir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+    const store = new SessionStore({ directory: dir });
+
+    // Missing directory and missing file.
+    const missingDirStore = new SessionStore({ directory: join(outsideDir, "nonexistent") });
+    await expect(missingDirStore.delete("alpha")).rejects.toMatchObject({
+      name: "SessionStoreError",
+      code: "NOT_FOUND",
+    });
+    await expect(store.delete("missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(store.delete("../escape")).rejects.toMatchObject({ code: "INVALID_ID" });
+    await expect(store.delete("a/b")).rejects.toMatchObject({ code: "INVALID_ID" });
+
+    // Happy path.
+    await store.save(makeStoredSession({ id: "deletable" }));
+    expect(await store.exists("deletable")).toBe(true);
+    await store.delete("deletable");
+    expect(await store.exists("deletable")).toBe(false);
+    await expect(store.load("deletable")).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // Refuse deleting a symlink target and leave the external file intact.
+    const outsideFile = join(outsideDir, "target.json");
+    await writeFile(outsideFile, JSON.stringify(makeStoredSession({ id: "sym-target" })));
+    await symlink(outsideFile, join(dir, "sym-target.json"));
+    await expect(store.delete("sym-target")).rejects.toMatchObject({ code: "IO_ERROR" });
+    expect(await readFile(outsideFile, "utf8")).toContain("sym-target");
+
+    // Refuse deleting a directory named <id>.json.
+    await mkdir(join(dir, "dir-entry.json"));
+    await expect(store.delete("dir-entry")).rejects.toMatchObject({ code: "IO_ERROR" });
+  });
+
+  it("serializes concurrent save and delete operations without races or resurrection", async () => {
+    const dir = await makeTempDir();
+    const store = new SessionStore({ directory: dir });
+
+    // save then delete -> deleted.
+    await Promise.all([
+      store.save(makeStoredSession({ id: "race-1", title: "V1" })),
+      store.delete("race-1"),
+    ]);
+    expect(await store.exists("race-1")).toBe(false);
+
+    // delete then save -> newly saved version exists.
+    await store.save(makeStoredSession({ id: "race-2", title: "Old" }));
+    await Promise.all([
+      store.delete("race-2"),
+      store.save(makeStoredSession({ id: "race-2", title: "New" })),
+    ]);
+    expect((await store.load("race-2")).title).toBe("New");
+
+    // Mixed sequence ends with final save and no leftover temp files.
+    await Promise.all([
+      store.save(makeStoredSession({ id: "race-3", title: "S1" })),
+      store.delete("race-3"),
+      store.save(makeStoredSession({ id: "race-3", title: "S2" })),
+      store.delete("race-3"),
+      store.save(makeStoredSession({ id: "race-3", title: "S3" })),
+    ]);
+    expect((await store.load("race-3")).title).toBe("S3");
+    const files = await readdir(dir);
+    expect(files.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // Failed save does not block a queued delete.
+    const invalid = {
+      ...makeStoredSession({ id: "race-3" }),
+      messages: [{ role: "tool", toolCallId: "orphan", name: "read_file", content: "{}" }],
+    } as unknown as StoredSession;
+    const [saveResult, deleteResult] = await Promise.allSettled([
+      store.save(invalid),
+      store.delete("race-3"),
+    ]);
+    expect(saveResult.status).toBe("rejected");
+    expect(deleteResult.status).toBe("fulfilled");
+    expect(await store.exists("race-3")).toBe(false);
+
+    // Concurrent double delete: exactly one succeeds and one returns NOT_FOUND.
+    await store.save(makeStoredSession({ id: "race-4" }));
+    const doubleDelete = await Promise.allSettled([store.delete("race-4"), store.delete("race-4")]);
+    const fulfilled = doubleDelete.filter((result) => result.status === "fulfilled");
+    const rejected = doubleDelete.filter((result) => result.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("enforces maximum session file-size limits on save, load, and list", async () => {
+    const dir = await makeTempDir();
+    const store = new SessionStore({ directory: dir, maxSessionBytes: 600 });
+
+    const small = makeStoredSession({ id: "small-ok", title: "Small" });
+    await store.save(small);
+
+    const oversized = makeStoredSession({
+      id: "small-ok",
+      title: "Too large",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "x".repeat(1_000) },
+      ],
+    });
+    await expect(store.save(oversized)).rejects.toMatchObject({
+      name: "SessionStoreError",
+      code: "TOO_LARGE",
+    });
+    // Prior valid session remains untouched.
+    expect((await store.load("small-ok")).title).toBe("Small");
+
+    // Pre-existing oversized file on disk is rejected by load() and skipped by list().
+    await writeFile(join(dir, "huge-file.json"), JSON.stringify(makeStoredSession({
+      id: "huge-file",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "y".repeat(2_000) },
+      ],
+    })));
+    await expect(store.load("huge-file")).rejects.toMatchObject({ code: "TOO_LARGE" });
+
+    const listed = await store.list();
+    expect(listed.sessions.map((item) => item.id)).toEqual(["small-ok"]);
+    expect(listed.skipped).toEqual([
+      expect.objectContaining({ id: "huge-file", code: "TOO_LARGE" }),
+    ]);
+  });
+
+  it("enforces maximum session scan limits deterministically in list()", async () => {
+    const dir = await makeTempDir();
+    const store = new SessionStore({ directory: dir, maxListedSessions: 2 });
+
+    await store.save(makeStoredSession({ id: "session-a", updatedAt: "2026-01-01T00:00:01.000Z", createdAt: "2026-01-01T00:00:00.000Z" }));
+    await store.save(makeStoredSession({ id: "session-b", updatedAt: "2026-01-01T00:00:02.000Z", createdAt: "2026-01-01T00:00:00.000Z" }));
+    await store.save(makeStoredSession({ id: "session-c", updatedAt: "2026-01-01T00:00:03.000Z", createdAt: "2026-01-01T00:00:00.000Z" }));
+
+    const listed = await store.list();
+    expect(listed.truncated).toBe(true);
+    expect(listed.sessions.map((item) => item.id)).toEqual(["session-b", "session-a"]);
+
+    // Exact ID resolution still works beyond the list scan cap.
+    expect(await store.resolveId("session-c")).toBe("session-c");
+
+    const fullStore = new SessionStore({ directory: dir, maxListedSessions: 3 });
+    const fullList = await fullStore.list();
+    expect(fullList.truncated).toBeUndefined();
+    expect(fullList.sessions).toHaveLength(3);
+  });
+
+  it("filters listed sessions by workspaceRoot when requested", async () => {
+    const dir = await makeTempDir();
+    const store = new SessionStore({ directory: dir });
+
+    await store.save(makeStoredSession({ id: "ws-one", workspaceRoot: "/tmp/repo-a" }));
+    await store.save(makeStoredSession({ id: "ws-two", workspaceRoot: "/tmp/repo-b" }));
+    const withoutWs = makeStoredSession({ id: "ws-none" });
+    delete withoutWs.workspaceRoot;
+    await store.save(withoutWs);
+
+    const all = await store.list();
+    expect(all.sessions.map((item) => item.id).sort()).toEqual(["ws-none", "ws-one", "ws-two"]);
+
+    const filtered = await store.list({ workspaceRoot: "/tmp/repo-a/" });
+    expect(filtered.sessions.map((item) => item.id)).toEqual(["ws-one"]);
+  });
+
+  it("validates ISO-8601 timestamps and rejects updatedAt preceding createdAt", () => {
+    // Valid UTC, fractional seconds, and timezone offsets (equal instant).
+    expect(() =>
+      validateStoredSession(
+        makeStoredSession({
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T05:30:00.000+05:30",
+        }),
+      ),
+    ).not.toThrow();
+
+    // Leap year valid date.
+    expect(() =>
+      validateStoredSession(
+        makeStoredSession({
+          createdAt: "2024-02-29T12:00:00Z",
+          updatedAt: "2024-02-29T12:05:00Z",
+        }),
+      ),
+    ).not.toThrow();
+
+    for (const bad of [
+      "2026-01-01",
+      "Jan 1, 2026",
+      "2026-02-31T00:00:00.000Z",
+      "2026-02-29T00:00:00.000Z",
+      "2026-01-01T00:00:00+25:00",
+    ]) {
+      expect(() => validateStoredSession(makeStoredSession({ createdAt: bad, updatedAt: bad }))).toThrow(
+        SessionStoreError,
+      );
+    }
+
+    expect(() =>
+      validateStoredSession(
+        makeStoredSession({
+          createdAt: "2026-01-02T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        }),
+      ),
+    ).toThrow("updatedAt");
   });
 });

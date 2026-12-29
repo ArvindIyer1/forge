@@ -1,20 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
+import { providerSchema } from "../config/env.js";
 import type { ChatMessage, ProviderId } from "../providers/types.js";
 
 export const SESSION_SCHEMA_VERSION = 1;
 export const DEFAULT_SESSION_TITLE = "New conversation";
+export const MAX_SESSION_TITLE_LENGTH = 200;
+export const DEFAULT_MAX_SESSION_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_LISTED_SESSIONS = 1_000;
 const MAX_TITLE_LENGTH = 60;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/;
 
 export type SessionErrorCode =
   | "INVALID_ID"
   | "NOT_FOUND"
   | "CORRUPTED"
   | "INCOMPATIBLE_SCHEMA"
+  | "TOO_LARGE"
   | "IO_ERROR";
 
 export class SessionStoreError extends Error {
@@ -54,22 +62,61 @@ export interface SkippedSession {
   code: SessionErrorCode;
 }
 
+export interface SessionListOptions {
+  workspaceRoot?: string;
+}
+
 export interface SessionListResult {
   sessions: SessionSummary[];
   skipped: SkippedSession[];
+  truncated?: boolean;
 }
 
 export interface SessionStoreOptions {
   directory?: string;
   secrets?: readonly string[];
+  maxSessionBytes?: number;
+  maxListedSessions?: number;
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  const match = ISO_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tz = match[7];
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+
+  if (tz !== "Z") {
+    const offsetHour = Number(match[8]);
+    const offsetMinute = Number(match[9]);
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
+
+  // Reject impossible calendar dates (e.g. 2026-02-31) that Date.parse rolls over.
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  return !Number.isNaN(Date.parse(value));
 }
 
 const isoDateSchema = z.string().refine(
-  (value) => !Number.isNaN(Date.parse(value)),
-  "Expected a valid ISO timestamp.",
+  isValidIsoTimestamp,
+  "Expected a valid ISO-8601 timestamp.",
 );
-
-const providerIdSchema = z.enum(["gemini", "groq"]);
 
 const toolCallSchema = z.object({
   id: z.string().min(1),
@@ -107,10 +154,10 @@ const chatMessageSchema: z.ZodType<ChatMessage> = z.union([
 const storedSessionSchema = z.object({
   schemaVersion: z.literal(SESSION_SCHEMA_VERSION),
   id: z.string().regex(SESSION_ID_PATTERN, "Session ID contains invalid characters."),
-  title: z.string().min(1).max(200),
+  title: z.string().min(1).max(MAX_SESSION_TITLE_LENGTH),
   createdAt: isoDateSchema,
   updatedAt: isoDateSchema,
-  provider: providerIdSchema.optional(),
+  provider: providerSchema.optional(),
   model: z.string().min(1).max(200).optional(),
   workspaceRoot: z.string().min(1).max(4096).optional(),
   messages: z.array(chatMessageSchema),
@@ -172,6 +219,13 @@ export function validateStoredSession(raw: unknown, expectedId?: string): Stored
     throw new SessionStoreError(
       "CORRUPTED",
       `Session file ID "${session.id}" does not match expected ID "${expectedId}".`,
+    );
+  }
+
+  if (Date.parse(session.updatedAt) < Date.parse(session.createdAt)) {
+    throw new SessionStoreError(
+      "CORRUPTED",
+      "Session updatedAt timestamp must not precede createdAt.",
     );
   }
 
@@ -253,30 +307,36 @@ function validateToolCallIntegrity(messages: readonly ChatMessage[]): void {
 
 export class SessionStore {
   readonly directory: string;
+  readonly maxSessionBytes: number;
+  readonly maxListedSessions: number;
   private readonly secrets: readonly string[];
-  private readonly writeQueues = new Map<string, Promise<void>>();
+  private readonly operationQueues = new Map<string, Promise<void>>();
 
   constructor(options: SessionStoreOptions = {}) {
+    const maxSessionBytes = options.maxSessionBytes ?? DEFAULT_MAX_SESSION_BYTES;
+    const maxListedSessions = options.maxListedSessions ?? DEFAULT_MAX_LISTED_SESSIONS;
+    if (!Number.isInteger(maxSessionBytes) || maxSessionBytes < 1) {
+      throw new Error("SessionStore maxSessionBytes must be a positive whole number.");
+    }
+    if (!Number.isInteger(maxListedSessions) || maxListedSessions < 1) {
+      throw new Error("SessionStore maxListedSessions must be a positive whole number.");
+    }
+
     this.directory = options.directory ?? defaultSessionsDirectory();
-    this.secrets = (options.secrets ?? []).filter((secret) => secret.length > 0);
+    this.maxSessionBytes = maxSessionBytes;
+    this.maxListedSessions = maxListedSessions;
+    this.secrets = [...new Set((options.secrets ?? []).filter((secret) => secret.length > 0))]
+      .sort((left, right) => right.length - left.length);
   }
 
   async save(session: StoredSession): Promise<void> {
     assertValidSessionId(session.id);
+    return this.runExclusive(session.id, () => this.writeSessionAtomically(session));
+  }
 
-    const previous = this.writeQueues.get(session.id) ?? Promise.resolve();
-    const task = previous
-      .catch(() => undefined)
-      .then(() => this.writeSessionAtomically(session));
-    this.writeQueues.set(session.id, task);
-
-    try {
-      await task;
-    } finally {
-      if (this.writeQueues.get(session.id) === task) {
-        this.writeQueues.delete(session.id);
-      }
-    }
+  async delete(id: string): Promise<void> {
+    assertValidSessionId(id);
+    return this.runExclusive(id, () => this.deleteSessionFile(id));
   }
 
   async load(id: string): Promise<StoredSession> {
@@ -288,16 +348,26 @@ export class SessionStore {
     let rawText: string;
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      handle = await open(targetPath, "r");
+      const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+      handle = await open(targetPath, flags);
       const info = await handle.stat();
       if (!info.isFile()) {
         throw new SessionStoreError("CORRUPTED", `Session "${id}" is not a regular file.`);
       }
-      rawText = await handle.readFile({ encoding: "utf8" });
+      if (info.size > this.maxSessionBytes) {
+        throw new SessionStoreError(
+          "TOO_LARGE",
+          `Session "${id}" exceeds the maximum size limit of ${this.maxSessionBytes} bytes.`,
+        );
+      }
+      rawText = await readBoundedUtf8(handle, this.maxSessionBytes, id);
     } catch (error) {
       if (error instanceof SessionStoreError) throw error;
       if (isMissingPath(error)) {
         throw new SessionStoreError("NOT_FOUND", `Session "${id}" was not found.`, error);
+      }
+      if (isSymlinkError(error)) {
+        throw new SessionStoreError("IO_ERROR", "Refusing to access a symbolic link in session storage.", error);
       }
       throw new SessionStoreError("IO_ERROR", `Failed to read session "${id}".`, error);
     } finally {
@@ -352,7 +422,7 @@ export class SessionStore {
     }
   }
 
-  async list(): Promise<SessionListResult> {
+  async list(options: SessionListOptions = {}): Promise<SessionListResult> {
     let entries: string[];
     try {
       await this.assertDirectorySafe();
@@ -363,11 +433,18 @@ export class SessionStore {
       throw new SessionStoreError("IO_ERROR", "Failed to list saved sessions.", error);
     }
 
+    const candidates = entries
+      .filter((entry) => entry.endsWith(".json") && !entry.startsWith("."))
+      .sort();
+    const truncated = candidates.length > this.maxListedSessions;
+    const toScan = truncated ? candidates.slice(0, this.maxListedSessions) : candidates;
+    const normalizedWorkspace =
+      options.workspaceRoot !== undefined ? resolve(options.workspaceRoot) : undefined;
+
     const sessions: SessionSummary[] = [];
     const skipped: SkippedSession[] = [];
 
-    for (const entry of entries) {
-      if (!entry.endsWith(".json") || entry.startsWith(".")) continue;
+    for (const entry of toScan) {
       const id = entry.slice(0, -".json".length);
       if (!isValidSessionId(id)) {
         skipped.push({ id, code: "INVALID_ID", reason: "Filename is not a valid session ID." });
@@ -376,6 +453,11 @@ export class SessionStore {
 
       try {
         const stored = await this.load(id);
+        if (normalizedWorkspace !== undefined) {
+          if (!stored.workspaceRoot || resolve(stored.workspaceRoot) !== normalizedWorkspace) {
+            continue;
+          }
+        }
         sessions.push({
           schemaVersion: stored.schemaVersion,
           id: stored.id,
@@ -397,7 +479,63 @@ export class SessionStore {
     }
 
     sessions.sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-    return { sessions, skipped };
+    return truncated ? { sessions, skipped, truncated: true } : { sessions, skipped };
+  }
+
+  private async runExclusive<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.operationQueues.get(id) ?? Promise.resolve();
+    const task = previous.catch(() => undefined).then(operation);
+    const tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.operationQueues.set(id, tail);
+
+    try {
+      return await task;
+    } finally {
+      if (this.operationQueues.get(id) === tail) {
+        this.operationQueues.delete(id);
+      }
+    }
+  }
+
+  private async deleteSessionFile(id: string): Promise<void> {
+    try {
+      await this.assertDirectorySafe();
+    } catch (error) {
+      if (isMissingPath(error)) {
+        throw new SessionStoreError("NOT_FOUND", `Session "${id}" was not found.`, error);
+      }
+      throw error;
+    }
+
+    const targetPath = this.sessionPath(id);
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(targetPath);
+    } catch (error) {
+      if (isMissingPath(error)) {
+        throw new SessionStoreError("NOT_FOUND", `Session "${id}" was not found.`, error);
+      }
+      throw new SessionStoreError("IO_ERROR", `Failed to inspect session "${id}".`, error);
+    }
+
+    if (info.isSymbolicLink()) {
+      throw new SessionStoreError("IO_ERROR", "Refusing to access a symbolic link in session storage.");
+    }
+    if (!info.isFile()) {
+      throw new SessionStoreError("IO_ERROR", `Session "${id}" is not a regular file.`);
+    }
+
+    try {
+      await unlink(targetPath);
+    } catch (error) {
+      if (isMissingPath(error)) {
+        throw new SessionStoreError("NOT_FOUND", `Session "${id}" was not found.`, error);
+      }
+      throw new SessionStoreError("IO_ERROR", `Failed to delete session "${id}".`, error);
+    }
   }
 
   private sessionPath(id: string): string {
@@ -436,12 +574,18 @@ export class SessionStore {
       updatedAt: session.updatedAt,
       ...(session.provider ? { provider: session.provider } : {}),
       ...(session.model ? { model: this.redactString(session.model) } : {}),
-      ...(session.workspaceRoot ? { workspaceRoot: session.workspaceRoot } : {}),
+      ...(session.workspaceRoot ? { workspaceRoot: this.redactString(session.workspaceRoot) } : {}),
       messages: this.redactMessages(session.messages),
     };
 
     const validated = validateStoredSession(sanitized, session.id);
     const payload = `${JSON.stringify(validated, null, 2)}\n`;
+    if (Buffer.byteLength(payload, "utf8") > this.maxSessionBytes) {
+      throw new SessionStoreError(
+        "TOO_LARGE",
+        `Session "${validated.id}" exceeds the maximum size limit of ${this.maxSessionBytes} bytes.`,
+      );
+    }
 
     await this.ensureDirectory();
     const targetPath = this.sessionPath(validated.id);
@@ -512,6 +656,9 @@ export class SessionStore {
             ? {
                 toolCalls: message.toolCalls.map((call) => ({
                   ...call,
+                  ...(call.providerMetadata !== undefined
+                    ? { providerMetadata: this.redactValue(call.providerMetadata) }
+                    : {}),
                   arguments: this.redactValue(call.arguments),
                   ...(call.argumentError ? { argumentError: this.redactString(call.argumentError) } : {}),
                   ...(call.rawArguments ? { rawArguments: this.redactString(call.rawArguments) } : {}),
@@ -546,4 +693,35 @@ async function assertNotSymlink(targetPath: string): Promise<void> {
 
 function isMissingPath(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function isSymlinkError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ELOOP";
+}
+
+async function readBoundedUtf8(
+  handle: Awaited<ReturnType<typeof open>>,
+  maxBytes: number,
+  id: string,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+
+  while (true) {
+    const remaining = maxBytes + 1 - totalBytes;
+    const buffer = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      throw new SessionStoreError(
+        "TOO_LARGE",
+        `Session "${id}" exceeds the maximum size limit of ${maxBytes} bytes.`,
+      );
+    }
+    chunks.push(buffer.subarray(0, bytesRead));
+  }
+
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }

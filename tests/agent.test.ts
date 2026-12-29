@@ -5,6 +5,13 @@ import { join } from "node:path";
 import { z } from "zod";
 import { Agent } from "../src/agent/agent.js";
 import type { ChatMessage, ModelProvider, ProviderEvent, ToolCall } from "../src/providers/types.js";
+import {
+  DEFAULT_SESSION_TITLE,
+  SESSION_SCHEMA_VERSION,
+  SessionStore,
+  SessionStoreError,
+  type StoredSession,
+} from "../src/storage/session-store.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { Workspace } from "../src/tools/workspace.js";
 import { writeFileTool } from "../src/tools/write-file.js";
@@ -462,5 +469,207 @@ describe("Agent loop", () => {
     await expect(task).rejects.toThrow("Delete cancelled.");
     expect(await workspace.readTextFile("keep.txt")).toBe("stay\n");
     expect(agent.history).toHaveLength(1);
+  });
+});
+
+describe("Agent session lifecycle", () => {
+  it("renames, clears, and switches sessions while keeping metadata and snapshots consistent", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await mkdtemp(join(tmpdir(), "forge-agent-sessions-"));
+    temporaryRoots.push(sessionDir);
+    const store = new SessionStore({ directory: sessionDir });
+    const provider = new FakeProvider([
+      [{ type: "text_delta", text: "Hello!" }, { type: "turn_complete", toolCalls: [] }],
+      [{ type: "text_delta", text: "Second session." }, { type: "turn_complete", toolCalls: [] }],
+    ]);
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const originalId = agent.sessionId;
+    const originalCreatedAt = agent.sessionMetadata.createdAt;
+
+    await agent.runTask("Initial prompt");
+    expect(agent.renameSession("  Feature   work  ")).toBe("Feature work");
+    expect(agent.sessionId).toBe(originalId);
+    expect(agent.sessionMetadata.createdAt).toBe(originalCreatedAt);
+    expect(agent.sessionMetadata.provider).toBe("gemini");
+    expect(agent.sessionMetadata.model).toBe("fake-model");
+    expect(agent.sessionMetadata.workspaceRoot).toBe(workspace.root);
+
+    // Snapshots and metadata are isolated clones.
+    const snapshot = agent.getSessionSnapshot();
+    const meta = agent.sessionMetadata;
+    snapshot.title = "mutated";
+    meta.title = "mutated-meta";
+    expect(agent.sessionTitle).toBe("Feature work");
+
+    await store.save(agent.getSessionSnapshot());
+    expect((await store.load(originalId)).title).toBe("Feature work");
+
+    // clear() keeps session ID and metadata, resets title and messages to system-only.
+    agent.clear();
+    expect(agent.sessionId).toBe(originalId);
+    expect(agent.sessionTitle).toBe(DEFAULT_SESSION_TITLE);
+    expect(agent.sessionMetadata.createdAt).toBe(originalCreatedAt);
+    expect(agent.sessionMetadata.workspaceRoot).toBe(workspace.root);
+    expect(agent.hasConversationContent()).toBe(false);
+    expect(agent.history).toHaveLength(1);
+    expect(agent.history[0].role).toBe("system");
+
+    await store.save(agent.getSessionSnapshot());
+    const clearedStored = await store.load(originalId);
+    expect(clearedStored.id).toBe(originalId);
+    expect(clearedStored.title).toBe(DEFAULT_SESSION_TITLE);
+    expect(clearedStored.messages).toHaveLength(1);
+
+    // newSession() starts clean with a distinct ID and no stale history.
+    const secondId = agent.newSession();
+    expect(secondId).not.toBe(originalId);
+    expect(agent.sessionTitle).toBe(DEFAULT_SESSION_TITLE);
+    expect(agent.hasConversationContent()).toBe(false);
+    await agent.runTask("Fresh task");
+    expect(agent.history.some((m) => m.content === "Initial prompt")).toBe(false);
+  });
+
+  it("preserves metadata when loading stored sessions with or without a system message", async () => {
+    const workspace = await makeWorkspace();
+    const agent = new Agent(new FakeProvider([]), new ToolRegistry(), { workspace });
+
+    const withoutSystem: StoredSession = {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "legacy-no-sys",
+      title: DEFAULT_SESSION_TITLE,
+      createdAt: "2026-01-01T10:00:00.000Z",
+      updatedAt: "2026-01-01T10:05:00.000Z",
+      provider: "groq",
+      model: "llama-legacy",
+      workspaceRoot: "/tmp/other-ws",
+      messages: [
+        { role: "user", content: "Old user message" },
+        { role: "assistant", content: "Old reply" },
+      ],
+    };
+
+    agent.loadSession(withoutSystem);
+    expect(agent.sessionMetadata).toEqual({
+      id: "legacy-no-sys",
+      title: DEFAULT_SESSION_TITLE,
+      createdAt: "2026-01-01T10:00:00.000Z",
+      updatedAt: "2026-01-01T10:05:00.000Z",
+      provider: "groq",
+      model: "llama-legacy",
+      workspaceRoot: "/tmp/other-ws",
+    });
+    expect(agent.history[0].role).toBe("system");
+    expect(agent.history.slice(1)).toEqual(withoutSystem.messages);
+
+    const withSystem: StoredSession = {
+      ...withoutSystem,
+      id: "has-sys-session",
+      title: "Named session",
+      messages: [
+        { role: "system", content: "Stored system prompt" },
+        ...withoutSystem.messages,
+      ],
+    };
+    agent.loadSession(withSystem);
+    expect(agent.sessionMetadata.id).toBe("has-sys-session");
+    expect(agent.sessionTitle).toBe("Named session");
+    expect(agent.history).toEqual(withSystem.messages);
+  });
+
+  it("rejects invalid loadSession targets without replacing the active session", async () => {
+    const workspace = await makeWorkspace();
+    const agent = new Agent(
+      new FakeProvider([[{ type: "text_delta", text: "Active." }, { type: "turn_complete", toolCalls: [] }]]),
+      new ToolRegistry(),
+      { workspace },
+    );
+    const activeId = agent.sessionId;
+    await agent.runTask("Keep me");
+
+    const corrupted = {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "bad-session",
+      title: "Corrupt",
+      createdAt: "2026-01-02T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      messages: [{ role: "tool", toolCallId: "missing", name: "x", content: "{}" }],
+    } as unknown as StoredSession;
+
+    expect(() => agent.loadSession(corrupted)).toThrow(SessionStoreError);
+    expect(agent.sessionId).toBe(activeId);
+    expect(agent.history.some((m) => m.content === "Keep me")).toBe(true);
+  });
+
+  it("blocks session mutations during an active task and restores custom title on rollback", async () => {
+    const workspace = await makeWorkspace();
+    let releaseTurn!: () => void;
+    let turnStarted!: () => void;
+    const started = new Promise<void>((resolve) => { turnStarted = resolve; });
+    const blockedProvider: ModelProvider = {
+      id: "gemini",
+      model: "fake-model",
+      async *streamTurn(_messages, _tools, signal) {
+        turnStarted();
+        await new Promise<void>((resolve, reject) => {
+          releaseTurn = resolve;
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        yield { type: "turn_complete", toolCalls: [] };
+      },
+      formatError: (error) => String(error),
+    };
+
+    const agent = new Agent(blockedProvider, new ToolRegistry(), { workspace });
+    agent.renameSession("Planned work");
+    const beforeUpdatedAt = agent.sessionMetadata.updatedAt;
+    const controller = new AbortController();
+    const running = agent.runTask("Attempt task", {}, controller.signal);
+    await started;
+
+    const validStored: StoredSession = {
+      schemaVersion: SESSION_SCHEMA_VERSION,
+      id: "other-session",
+      title: "Other",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      messages: [{ role: "system", content: "sys" }],
+    };
+
+    expect(() => agent.newSession()).toThrow("while a task is running");
+    expect(() => agent.loadSession(validStored)).toThrow("while a task is running");
+    expect(() => agent.clear()).toThrow("while a task is running");
+    expect(() => agent.renameSession("Nope")).toThrow("while a task is running");
+
+    controller.abort(new Error("Aborted task."));
+    releaseTurn();
+    await expect(running).rejects.toThrow("Aborted task.");
+
+    expect(agent.history).toHaveLength(1);
+    expect(agent.sessionTitle).toBe("Planned work");
+    expect(agent.sessionMetadata.updatedAt).toBe(beforeUpdatedAt);
+  });
+
+  it("preserves prior stored and in-memory session when persistence fails", async () => {
+    const workspace = await makeWorkspace();
+    const sessionDir = await mkdtemp(join(tmpdir(), "forge-agent-persist-fail-"));
+    temporaryRoots.push(sessionDir);
+    const tinyStore = new SessionStore({ directory: sessionDir, maxSessionBytes: 1_500 });
+    const provider = new FakeProvider([
+      [{ type: "text_delta", text: "ok" }, { type: "turn_complete", toolCalls: [] }],
+      [{ type: "text_delta", text: "x".repeat(1_500) }, { type: "turn_complete", toolCalls: [] }],
+    ]);
+    const agent = new Agent(provider, new ToolRegistry(), { workspace });
+    const id = agent.sessionId;
+
+    await agent.runTask("Short");
+    await tinyStore.save(agent.getSessionSnapshot());
+    const savedBefore = await tinyStore.load(id);
+
+    await agent.runTask("Follow-up");
+    await expect(tinyStore.save(agent.getSessionSnapshot())).rejects.toMatchObject({ code: "TOO_LARGE" });
+
+    // In-memory conversation is intact and prior stored file is untouched.
+    expect(agent.history.some((m) => m.content === "Follow-up")).toBe(true);
+    expect(await tinyStore.load(id)).toEqual(savedBefore);
   });
 });

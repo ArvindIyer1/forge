@@ -1,6 +1,7 @@
 import type { ChatMessage, ProviderId } from "../providers/types.js";
 import {
   DEFAULT_SESSION_TITLE,
+  MAX_SESSION_TITLE_LENGTH,
   SESSION_SCHEMA_VERSION,
   deriveSessionTitle,
   generateSessionId,
@@ -16,6 +17,16 @@ export interface ConversationSessionInit {
   provider?: ProviderId;
   model?: string;
   workspaceRoot?: string;
+}
+
+export interface ConversationSessionRestoreOptions {
+  defaultSystemPrompt?: string;
+}
+
+export interface SessionCheckpoint {
+  readonly length: number;
+  readonly title: string;
+  readonly updatedAt: string;
 }
 
 export class ConversationSession {
@@ -39,7 +50,10 @@ export class ConversationSession {
     this.workspaceRoot = init.workspaceRoot;
   }
 
-  static fromStored(stored: StoredSession): ConversationSession {
+  static fromStored(
+    stored: StoredSession,
+    options: ConversationSessionRestoreOptions = {},
+  ): ConversationSession {
     const session = new ConversationSession({
       id: stored.id,
       title: stored.title,
@@ -49,7 +63,18 @@ export class ConversationSession {
       model: stored.model,
       workspaceRoot: stored.workspaceRoot,
     });
-    session.messages = stored.messages.map((message) => structuredClone(message));
+    const clonedMessages = stored.messages.map((message) => structuredClone(message));
+    if (
+      options.defaultSystemPrompt !== undefined &&
+      !clonedMessages.some((message) => message.role === "system")
+    ) {
+      session.messages = [
+        { role: "system", content: options.defaultSystemPrompt },
+        ...clonedMessages,
+      ];
+    } else {
+      session.messages = clonedMessages;
+    }
     return session;
   }
 
@@ -81,13 +106,40 @@ export class ConversationSession {
     return this.messages.some((message) => message.role !== "system");
   }
 
+  rename(title: string): string {
+    const normalized = title.replace(/\s+/g, " ").trim();
+    if (!normalized) {
+      throw new Error("Session title cannot be empty.");
+    }
+    if (normalized.length > MAX_SESSION_TITLE_LENGTH) {
+      throw new Error(`Session title must be at most ${MAX_SESSION_TITLE_LENGTH} characters.`);
+    }
+    this.sessionTitle = normalized;
+    this.sessionUpdatedAt = this.nextUpdatedAt();
+    return this.sessionTitle;
+  }
+
+  checkpoint(): SessionCheckpoint {
+    return {
+      length: this.messages.length,
+      title: this.sessionTitle,
+      updatedAt: this.sessionUpdatedAt,
+    };
+  }
+
+  restore(checkpoint: SessionCheckpoint): void {
+    this.messages.length = Math.max(0, Math.min(checkpoint.length, this.messages.length));
+    this.sessionTitle = checkpoint.title;
+    this.sessionUpdatedAt = checkpoint.updatedAt;
+  }
+
   append(message: ChatMessage): void {
     const cloned = structuredClone(message);
     this.messages.push(cloned);
     if (cloned.role === "user" && this.sessionTitle === DEFAULT_SESSION_TITLE) {
       this.sessionTitle = deriveSessionTitle(this.messages);
     }
-    this.sessionUpdatedAt = new Date().toISOString();
+    this.sessionUpdatedAt = this.nextUpdatedAt();
   }
 
   truncate(length: number): void {
@@ -95,13 +147,13 @@ export class ConversationSession {
     if (!this.hasConversationContent()) {
       this.sessionTitle = DEFAULT_SESSION_TITLE;
     }
-    this.sessionUpdatedAt = new Date().toISOString();
+    this.sessionUpdatedAt = this.nextUpdatedAt();
   }
 
   clear(): void {
     this.messages = [];
     this.sessionTitle = DEFAULT_SESSION_TITLE;
-    this.sessionUpdatedAt = new Date().toISOString();
+    this.sessionUpdatedAt = this.nextUpdatedAt();
   }
 
   toStored(): StoredSession {
@@ -110,5 +162,14 @@ export class ConversationSession {
       ...this.metadata,
       messages: this.messages.map((message) => structuredClone(message)),
     };
+  }
+
+  private nextUpdatedAt(): string {
+    const createdMs = Date.parse(this.createdAt);
+    const nowMs = Date.now();
+    if (Number.isNaN(createdMs) || nowMs >= createdMs) {
+      return new Date(nowMs).toISOString();
+    }
+    return new Date(createdMs).toISOString();
   }
 }
