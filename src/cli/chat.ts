@@ -135,8 +135,9 @@ export async function startTerminalChat(
     output.write("Approve this change? [A]pprove / [R]eject (Enter rejects): ");
 
     while (true) {
-      const answer = (await nextLine(signal))?.trim().toLowerCase();
-      if (answer === null) throw new Error("Approval prompt closed.");
+      const rawAnswer = await nextLine(signal);
+      if (rawAnswer === null) throw new Error("Approval prompt closed.");
+      const answer = rawAnswer.trim().toLowerCase();
       if (answer === "a" || answer === "approve") {
         output.write("Approved.\n");
         return "approved";

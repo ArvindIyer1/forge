@@ -193,6 +193,10 @@ export class Workspace {
   }
 }
 
+export function isIgnoredDirectory(name: string): boolean {
+  return ignoredDirectories.has(name.toLowerCase());
+}
+
 export function isSensitivePath(path: string): boolean {
   return normalizePathSeparators(path)
     .split("/")

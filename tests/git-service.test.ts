@@ -161,6 +161,43 @@ describe("GitService repository discovery and boundaries", () => {
     await expect(outerService!.validatePath("nested/file.txt")).rejects.toThrow("Nested Git repositories");
     expect((await GitService.create(await Workspace.create(nested)))?.root).toBe(await realpath(nested));
   });
+
+  it("skips ignored directories during boundary scans while still rejecting nested repos targeted by path", async () => {
+    const outer = await temp();
+    await git(outer, ["init", "-q"]);
+    await git(outer, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "initial"]);
+
+    // Create a directory depth well over MAX_BOUNDARY_SCAN_DEPTH (64) inside node_modules,
+    // plus dist and coverage folders. Unscoped Git calls must skip them without hitting the limit.
+    let deepDir = join(outer, "node_modules");
+    for (let depth = 0; depth < 70; depth += 1) {
+      deepDir = join(deepDir, `d${depth}`);
+    }
+    await mkdir(deepDir, { recursive: true });
+    await writeFile(join(deepDir, "index.js"), "module.exports = 1;\n");
+    await mkdir(join(outer, "dist"), { recursive: true });
+    await mkdir(join(outer, "coverage"), { recursive: true });
+    await writeFile(join(outer, "dist", "bundle.js"), "console.log(1);\n");
+    await writeFile(join(outer, "coverage", "lcov.info"), "end_of_record\n");
+
+    const outerService = await GitService.create(await Workspace.create(outer));
+    expect(outerService?.root).toBe(await realpath(outer));
+    await expect(outerService!.runReadOnly("status")).resolves.toMatchObject({ truncated: false });
+    await expect(outerService!.runReadOnly("diff")).resolves.toMatchObject({ truncated: false });
+    await expect(outerService!.validatePath("node_modules/d0/file.js")).resolves.toBe("node_modules/d0/file.js");
+
+    // A nested repository inside an ignored directory must still be blocked when explicitly targeted.
+    const nestedInIgnored = join(outer, "node_modules", "nested-pkg");
+    await mkdir(nestedInIgnored, { recursive: true });
+    await git(nestedInIgnored, ["init", "-q"]);
+    await expect(outerService!.validatePath("node_modules/nested-pkg/index.js")).rejects.toThrow("Nested Git repositories");
+    await expect(outerService!.runReadOnly("diff", { path: "node_modules/nested-pkg/index.js" })).rejects.toThrow("Nested Git repositories");
+    await expect(outerService!.runReadOnly("status")).resolves.toMatchObject({ truncated: false });
+
+    const distRepo = join(outer, "dist");
+    await git(distRepo, ["init", "-q"]);
+    await expect(outerService!.validatePath("dist/bundle.js")).rejects.toThrow("Nested Git repositories");
+  });
 });
 
 describe("GitService read-only invocation and path validation", () => {

@@ -280,6 +280,29 @@ describe("terminal file approval", () => {
     expect(agent.history).toHaveLength(1);
     expect(output.text).toContain("Turn cancelled.");
   });
+
+  it("handles EOF during approval prompt as a closed prompt error without modifying files", async () => {
+    const workspace = await makeWorkspace();
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const agent = makeAgent(workspace);
+    const running = startTerminalChat(new WriteThenFinishProvider(), agent, { input, output });
+
+    input.write("create a file\n");
+    await waitForOutput(output, "[A]pprove / [R]eject (Enter rejects)");
+    input.end();
+    await running;
+
+    await expect(workspace.readTextFile("new.txt")).rejects.toThrow();
+    expect(output.text).not.toContain("Rejected. No file change was made.");
+    expect(output.text).toContain("Goodbye!");
+    const toolMessage = agent.history.find((message) => message.role === "tool");
+    expect(toolMessage).toBeDefined();
+    expect(JSON.parse(toolMessage!.content)).toEqual({
+      ok: false,
+      error: "Approval prompt closed.",
+    });
+  });
 });
 
 describe("terminal Git presentation", () => {
