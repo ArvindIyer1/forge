@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, readdir, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isSensitivePath as isWorkspaceSensitivePath } from "../tools/workspace.js";
+import {
+  isIgnoredDirectory,
+  isSensitivePath as isWorkspaceSensitivePath,
+} from "../tools/workspace.js";
 import type { Workspace } from "../tools/workspace.js";
 import { parseGitStatus } from "./git-parsers.js";
 
@@ -165,7 +168,8 @@ export class GitService {
       try {
         paths.push(await this.validatePathWithinRoot(candidate));
         pathBytes += Buffer.byteLength(candidate, "utf8");
-      } catch {
+      } catch (error) {
+        if (error instanceof NestedRepositoryError) throw error;
         // Exclude paths that are blocked, inaccessible, symlinked, or outside this repository.
       }
     }
@@ -197,18 +201,35 @@ export class GitService {
     }
 
     // Check each existing component without following symlinks. Deleted paths remain valid.
+    // For paths inside ignored directories (skipped during the full-tree boundary scan),
+    // verify directly that no parent component is a nested Git repository.
     let current = this.repositoryRoot;
+    let inIgnoredDirectory = false;
     for (const segment of segments) {
       current = join(current, segment);
       try {
         const info = await lstat(current);
         if (info.isSymbolicLink()) throw new Error("Symbolic links are not allowed for Git paths.");
+        if (info.isDirectory()) {
+          if (isIgnoredDirectory(segment)) inIgnoredDirectory = true;
+          if (inIgnoredDirectory) await this.assertNoGitMarker(current);
+        }
       } catch (error) {
         if (isFsError(error, "ENOENT")) break;
         throw error;
       }
     }
     return path;
+  }
+
+  private async assertNoGitMarker(directory: string): Promise<void> {
+    try {
+      await lstat(join(directory, ".git"));
+    } catch (error) {
+      if (isFsError(error, "ENOENT")) return;
+      throw error;
+    }
+    throw new NestedRepositoryError();
   }
 
   private async assertNoNestedRepositories(): Promise<void> {
@@ -221,15 +242,25 @@ export class GitService {
       for (const entry of entries) {
         if (entry.name === ".git") {
           if (directory !== this.repositoryRoot) {
-            throw new Error("Nested Git repositories are outside the selected repository boundary.");
+            throw new NestedRepositoryError();
           }
           continue;
         }
         if (entry.isSymbolicLink()) continue;
-        if (entry.isDirectory()) await walk(join(directory, entry.name), depth + 1);
+        if (entry.isDirectory()) {
+          if (isIgnoredDirectory(entry.name)) continue;
+          await walk(join(directory, entry.name), depth + 1);
+        }
       }
     };
     await walk(this.repositoryRoot, 0);
+  }
+}
+
+class NestedRepositoryError extends Error {
+  constructor() {
+    super("Nested Git repositories are outside the selected repository boundary.");
+    this.name = "NestedRepositoryError";
   }
 }
 
