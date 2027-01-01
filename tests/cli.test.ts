@@ -281,27 +281,81 @@ describe("terminal file approval", () => {
     expect(output.text).toContain("Turn cancelled.");
   });
 
-  it("handles EOF during approval prompt as a closed prompt error without modifying files", async () => {
+  it("aborts the active task on EOF during approval without making extra provider calls or modifying files", async () => {
+    let providerCalls = 0;
+    const provider: ModelProvider = {
+      id: "gemini",
+      model: "mock-model",
+      async *streamTurn(): AsyncGenerator<ProviderEvent> {
+        providerCalls += 1;
+        yield {
+          type: "turn_complete",
+          toolCalls: [{ id: "write-1", name: "write_file", arguments: { path: "new.txt", content: "hello\n" } }],
+        };
+      },
+      formatError(error: unknown): string {
+        return error instanceof Error ? error.message : String(error);
+      },
+    };
+
     const workspace = await makeWorkspace();
     const input = new PassThrough();
     const output = new CaptureOutput();
-    const agent = makeAgent(workspace);
-    const running = startTerminalChat(new WriteThenFinishProvider(), agent, { input, output });
+    const agent = makeAgent(workspace, provider);
+    const running = startTerminalChat(provider, agent, { input, output });
 
     input.write("create a file\n");
     await waitForOutput(output, "[A]pprove / [R]eject (Enter rejects)");
     input.end();
     await running;
 
+    expect(providerCalls).toBe(1);
     await expect(workspace.readTextFile("new.txt")).rejects.toThrow();
+    expect(agent.history).toHaveLength(1);
+    expect(output.text).toContain("Approval prompt closed.");
+    expect(output.text).toContain("Turn cancelled.");
     expect(output.text).not.toContain("Rejected. No file change was made.");
     expect(output.text).toContain("Goodbye!");
-    const toolMessage = agent.history.find((message) => message.role === "tool");
-    expect(toolMessage).toBeDefined();
-    expect(JSON.parse(toolMessage!.content)).toEqual({
-      ok: false,
-      error: "Approval prompt closed.",
-    });
+  });
+
+  it("aborts delete approval on EOF after an invalid answer without deleting the file", async () => {
+    let providerCalls = 0;
+    const provider: ModelProvider = {
+      id: "gemini",
+      model: "mock-model",
+      async *streamTurn(): AsyncGenerator<ProviderEvent> {
+        providerCalls += 1;
+        yield {
+          type: "turn_complete",
+          toolCalls: [{ id: "delete-1", name: "delete_file", arguments: { path: "old.txt" } }],
+        };
+      },
+      formatError(error: unknown): string {
+        return error instanceof Error ? error.message : String(error);
+      },
+    };
+
+    const workspace = await makeWorkspace();
+    await writeFile(join(workspace.root, "old.txt"), "keep\n");
+    const input = new PassThrough();
+    const output = new CaptureOutput();
+    const agent = makeDeleteAgent(workspace, provider);
+    const running = startTerminalChat(provider, agent, { input, output });
+
+    input.write("delete old.txt\n");
+    await waitForOutput(output, "[A]pprove / [R]eject (Enter rejects)");
+    input.write("maybe\n");
+    await waitForOutput(output, "Enter A to approve or R to reject.");
+    input.end();
+    await running;
+
+    expect(providerCalls).toBe(1);
+    expect(await workspace.readTextFile("old.txt")).toBe("keep\n");
+    expect(agent.history).toHaveLength(1);
+    expect(output.text).toContain("Approval prompt closed.");
+    expect(output.text).toContain("Turn cancelled.");
+    expect(output.text).not.toContain("Rejected. No file change was made.");
+    expect(output.text).toContain("Goodbye!");
   });
 });
 

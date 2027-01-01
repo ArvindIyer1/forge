@@ -198,6 +198,22 @@ describe("GitService repository discovery and boundaries", () => {
     await git(distRepo, ["init", "-q"]);
     await expect(outerService!.validatePath("dist/bundle.js")).rejects.toThrow("Nested Git repositories");
   });
+
+  it("re-throws nested-repository errors during unscoped diff for tracked files inside ignored directories", async () => {
+    const outer = await temp();
+    await git(outer, ["init", "-q"]);
+    await addAndCommit(outer, { "dist/bundle.js": "before\n" });
+
+    // Modify the tracked file inside an ignored directory that also contains a nested .git marker.
+    await writeFile(join(outer, "dist", "bundle.js"), "after\n");
+    await git(join(outer, "dist"), ["init", "-q"]);
+
+    const outerService = await GitService.create(await Workspace.create(outer));
+    await expect(outerService!.runReadOnly("diff")).rejects.toThrow("Nested Git repositories");
+
+    await git(outer, ["add", "-f", "dist/bundle.js"]);
+    await expect(outerService!.runReadOnly("diff_staged")).rejects.toThrow("Nested Git repositories");
+  });
 });
 
 describe("GitService read-only invocation and path validation", () => {

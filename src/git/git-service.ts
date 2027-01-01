@@ -168,7 +168,8 @@ export class GitService {
       try {
         paths.push(await this.validatePathWithinRoot(candidate));
         pathBytes += Buffer.byteLength(candidate, "utf8");
-      } catch {
+      } catch (error) {
+        if (error instanceof NestedRepositoryError) throw error;
         // Exclude paths that are blocked, inaccessible, symlinked, or outside this repository.
       }
     }
@@ -228,7 +229,7 @@ export class GitService {
       if (isFsError(error, "ENOENT")) return;
       throw error;
     }
-    throw new Error("Nested Git repositories are outside the selected repository boundary.");
+    throw new NestedRepositoryError();
   }
 
   private async assertNoNestedRepositories(): Promise<void> {
@@ -241,7 +242,7 @@ export class GitService {
       for (const entry of entries) {
         if (entry.name === ".git") {
           if (directory !== this.repositoryRoot) {
-            throw new Error("Nested Git repositories are outside the selected repository boundary.");
+            throw new NestedRepositoryError();
           }
           continue;
         }
@@ -253,6 +254,13 @@ export class GitService {
       }
     };
     await walk(this.repositoryRoot, 0);
+  }
+}
+
+class NestedRepositoryError extends Error {
+  constructor() {
+    super("Nested Git repositories are outside the selected repository boundary.");
+    this.name = "NestedRepositoryError";
   }
 }
 
